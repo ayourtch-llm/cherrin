@@ -1,0 +1,5 @@
+/target
+/model/
+/models/
+*.session
+*.session.partial

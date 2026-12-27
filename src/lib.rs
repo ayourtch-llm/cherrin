@@ -1,0 +1,32 @@
+pub mod adapter;
+pub mod agent;
+pub mod chat;
+pub mod container;
+#[cfg(target_os = "linux")]
+pub mod cuda;
+pub mod download;
+pub mod engram;
+pub mod expert;
+pub mod gguf;
+#[cfg(target_os = "macos")]
+pub mod gpu;
+pub mod grouped;
+pub mod guess;
+pub mod lua_vm;
+pub mod majorana;
+pub mod matrix;
+pub mod model;
+pub mod models;
+pub mod pick;
+pub mod pool;
+pub mod reference;
+pub mod rotation;
+pub mod server;
+#[cfg(target_arch = "aarch64")]
+mod simd;
+#[cfg(target_arch = "x86_64")]
+#[path = "simd_x86.rs"]
+mod simd;
+pub mod trellis;
+pub mod vision;
+pub mod vocab;

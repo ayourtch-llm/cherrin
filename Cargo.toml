@@ -1,0 +1,35 @@
+[package]
+name = "cherrin"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+default = ["https", "lua"]
+# Lets `cherrin agent` use servers with https. Other processors than those below are built without it.
+https = ["dep:rustls", "dep:rustls-graviola", "ureq/rustls-no-provider", "ureq/rustls-webpki-roots"]
+# Embedded sandboxed Lua 5.4 inline coprocessor (`--lua`).
+lua = ["dep:mlua"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4", features = ["derive", "env"] }
+half = "2.7.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+memmap2 = "0.9.12"
+mlua = { version = "0.11", features = ["lua54", "vendored"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tiny_http = { version = "0.12", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+ureq = { version = "3.6", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+
+# These have no C code, so checking for another platform needs no C compiler.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-graviola = { version = "0.4", optional = true }

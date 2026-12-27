@@ -1,0 +1,192 @@
+[
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ],
+   "reasoning_effort": "high"
+  },
+  "text": "<|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.\n\nBe brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.8<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are neutrino."
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "text": "<|message_system|><|content_text|>You are neutrino.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|><|message_model|><|content_text|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": " "
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "text": "<|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": [
+      {
+       "type": "text",
+       "text": "A"
+      },
+      {
+       "type": "text",
+       "text": "B"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.<|end_message|><|message_system|><|content_text|>A<|end_message|><|message_system|><|content_text|>B<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes?",
+     "reasoning_content": "Hm"
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    },
+    {
+     "role": "system",
+     "content": "Later"
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|><|message_model|><|content_thinking|>Hm<|end_message|><|message_model|><|content_text|>Yes?<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Hi 🪿<|end_message|><|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.\n\nLater<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|>"
+ },
+ {
+  "request": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "description": "Read ünicode",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "deep": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi 🪿"
+    },
+    {
+     "role": "assistant",
+     "content": "Looking.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": {
+         "path": "a \"b\"\n",
+         "deep": true
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "contents"
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "1"
+      },
+      {
+       "type": "text",
+       "text": "2"
+      }
+     ]
+    }
+   ]
+  },
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read ünicode\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"deep\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.\n\nBe brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi 🪿<|end_message|><|message_model|><|content_text|>Looking.<|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"deep\":true,\"path\":\"a \\\"b\\\"\\n\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_text|>contents<|end_message|><|message_user|><|content_text|>1<|end_message|><|message_user|><|content_text|>2<|end_message|>"
+ }
+]
