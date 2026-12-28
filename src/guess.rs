@@ -5,6 +5,19 @@ use anyhow::Result;
 
 use crate::{chat::END_OF_REPLY, vision::FIRST_PICTURE_TOKEN};
 
+/// A zero-VRAM CPU-side speculative drafter (e.g. [`crate::suffix_mem::SuffixDrafter`], an AST/LSP
+/// drafter, or a custom prefix trie). Every drafted token is verified against the base model by
+/// [`check`], so replies remain bit-identical regardless of what a drafter proposes.
+pub trait CpuDrafter: Send + Sync {
+    /// Propose up to `most` continuation tokens following `context`.
+    /// Returns `(guesses, is_strong_verbatim)` where `is_strong_verbatim` marks high-confidence
+    /// exact span matches that may preempt the neural draft head when at least `ENOUGH` tokens match.
+    fn draft(&self, context: &[u32], most: usize, least: usize, sure: f32) -> (Vec<u32>, bool);
+
+    /// Optional hook to index newly read prompt/tool tokens or generated replies during a live session.
+    fn ingest(&mut self, _tokens: &[u32]) {}
+}
+
 /// Most tokens to guess at once.
 pub const MOST: usize = 15;
 /// Shorter matches are wrong too often to be worth checking.
@@ -29,7 +42,18 @@ pub fn next(
     most: usize,
     draft: impl FnOnce(u32, usize, f32) -> Result<Option<Vec<u32>>>,
 ) -> Result<Vec<u32>> {
-    next_with(tokens, most, LEAST_MATCH, draft)
+    next_with_corpus(tokens, most, &[], draft)
+}
+
+/// Like [`next`], also consulting one or more [`CpuDrafter`] instances (e.g. a per-session tool-result
+/// index and/or a pre-indexed codebase corpus) before falling back to the neural draft head.
+pub fn next_with_corpus(
+    tokens: &[u32],
+    most: usize,
+    corpora: &[&dyn CpuDrafter],
+    draft: impl FnOnce(u32, usize, f32) -> Result<Option<Vec<u32>>>,
+) -> Result<Vec<u32>> {
+    next_with(tokens, most, LEAST_MATCH, corpora, draft)
 }
 
 /// [`next`] without a GPU, where guesses from earlier text must be right more often to be worth reading along.
@@ -38,20 +62,60 @@ pub fn next_on_cpu(
     most: usize,
     draft: impl FnOnce(u32, usize, f32) -> Result<Option<Vec<u32>>>,
 ) -> Result<Vec<u32>> {
-    next_with(tokens, most, LEAST_MATCH_ON_CPU, draft)
+    next_on_cpu_with_corpus(tokens, most, &[], draft)
+}
+
+/// [`next_on_cpu`] with optional [`CpuDrafter`] instances.
+pub fn next_on_cpu_with_corpus(
+    tokens: &[u32],
+    most: usize,
+    corpora: &[&dyn CpuDrafter],
+    draft: impl FnOnce(u32, usize, f32) -> Result<Option<Vec<u32>>>,
+) -> Result<Vec<u32>> {
+    next_with(tokens, most, LEAST_MATCH_ON_CPU, corpora, draft)
+}
+
+fn best_corpus_draft(tokens: &[u32], most: usize, least: usize, corpora: &[&dyn CpuDrafter]) -> (Vec<u32>, bool) {
+    let mut best = Vec::new();
+    let mut best_strong = false;
+    for corpus in corpora {
+        let (cand, strong) = corpus.draft(tokens, most, least, SURE);
+        if (strong && !best_strong && !cand.is_empty())
+            || (strong == best_strong && cand.len() > best.len())
+            || (best.is_empty() && !cand.is_empty())
+        {
+            best = cand;
+            best_strong = strong;
+        }
+    }
+    (best, best_strong)
 }
 
 fn next_with(
     tokens: &[u32],
     most: usize,
     least: usize,
+    corpora: &[&dyn CpuDrafter],
     draft: impl FnOnce(u32, usize, f32) -> Result<Option<Vec<u32>>>,
 ) -> Result<Vec<u32>> {
     let found = repeated(tokens, most, least);
-    let (false, Some(&last)) = (found.len() >= ENOUGH.min(most), tokens.last()) else {
+    let enough = ENOUGH.min(most);
+    if found.len() >= enough {
         return Ok(found.to_vec());
+    }
+    let (corpus_guess, strong_verbatim) = best_corpus_draft(tokens, most, least, corpora);
+    if strong_verbatim && corpus_guess.len() >= enough {
+        return Ok(corpus_guess);
+    }
+    let fallback = if corpus_guess.len() > found.len() {
+        corpus_guess
+    } else {
+        found.to_vec()
     };
-    Ok(draft(last, most.min(MOST_DRAFTED), SURE)?.unwrap_or_else(|| found.to_vec()))
+    let Some(&last) = tokens.last() else {
+        return Ok(fallback);
+    };
+    Ok(draft(last, most.min(MOST_DRAFTED), SURE)?.unwrap_or(fallback))
 }
 
 /// What followed the longest earlier match for the end of `tokens`, or the latest of those. The last of `tokens`

@@ -868,3 +868,151 @@ fn engram_matches_cpu_batches_and_saves() {
     let _ = std::fs::remove_file(&eng_path);
     let _ = std::fs::remove_file(&ses_path);
 }
+
+/// `CHRKVC1` cross-layer int4 KV codec must be bit-identical across batch splits, `undo`, and
+/// `checkpoint`/`rewind` across the sink (`16`), recent (`128`), compressed (`>= 144`), and
+/// hot-ring wrap (`>= 256`) boundaries.
+#[test]
+#[ignore = "needs the model file and a GPU"]
+fn kv_codec_batches_and_rewind_are_bit_exact() {
+    let c = Container::open(&crate::models::find_neutrino()).unwrap();
+    let model = Model::load(&c).unwrap();
+    let codec = if let Ok(p) = std::env::var("CHERRIN_KV_CODEC") {
+        crate::kv_codec::KvCodec::load(std::path::Path::new(&p)).unwrap()
+    } else {
+        // Self-contained deterministic codec so this test runs anywhere without extra files.
+        let group_defs = [
+            ("L05", vec![5usize]),
+            ("L11", vec![11, 23, 35]),
+            ("L17", vec![17, 29, 41]),
+            ("L23", vec![47]),
+        ];
+        let ranks = [64usize, 128, 128, 64];
+        let mut seed = 0x51a7_2026_1228_0001u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.05
+        };
+        let mut groups = Vec::new();
+        let mut run_decs: [Option<crate::kv_codec::RunDecoder>; crate::kv_codec::FULL_RUNS_COUNT] =
+            std::array::from_fn(|_| None);
+        for (g, ((name, runs), rank)) in group_defs.into_iter().zip(ranks).enumerate() {
+            let in_dim = runs.len() * 2 * KV_DIM;
+            let enc_f16: Vec<u16> = (0..rank * in_dim)
+                .map(|_| half::f16::from_f32(next_f32()).to_bits())
+                .collect();
+            let enc_bias: Vec<f32> = (0..rank).map(|_| 7.5 + next_f32()).collect();
+            let full_indices: Vec<usize> = runs
+                .iter()
+                .map(|&r| crate::kv_codec::full_run_index(r).unwrap())
+                .collect();
+            for &r in &runs {
+                let fi = crate::kv_codec::full_run_index(r).unwrap();
+                run_decs[fi] = Some(crate::kv_codec::RunDecoder {
+                    group: g,
+                    run: r,
+                    rank,
+                    wk_f16: (0..KV_DIM * rank)
+                        .map(|_| half::f16::from_f32(next_f32()).to_bits())
+                        .collect(),
+                    wv_f16: (0..KV_DIM * rank)
+                        .map(|_| half::f16::from_f32(next_f32()).to_bits())
+                        .collect(),
+                    mu_k: (0..KV_DIM).map(|_| next_f32()).collect(),
+                    mu_v: (0..KV_DIM).map(|_| next_f32()).collect(),
+                });
+            }
+            groups.push(crate::kv_codec::GroupCodec {
+                name: name.to_string(),
+                full_indices,
+                runs,
+                rank,
+                enc_f16,
+                enc_bias,
+            });
+        }
+        let path = std::env::temp_dir().join(format!("cherrin_kvc_gpu_test_{}.codec", std::process::id()));
+        let built = crate::kv_codec::KvCodec::from_parts(
+            16,
+            128,
+            groups,
+            run_decs.map(|o| o.unwrap()),
+            serde_json::json!({"synthetic": true}),
+        );
+        built.save(&path).unwrap();
+        let loaded = crate::kv_codec::KvCodec::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        loaded
+    };
+
+    let mut gpu = GpuModel::new(&c, &model).unwrap();
+    gpu.set_kv_codec(&codec).unwrap();
+
+    // 320 tokens crosses sinks (16), recent+sinks (144), and HOT_RING wrap (256)!
+    let tokens: Vec<u32> = (0..320u64).map(|i| ((i * i * 3571 + 41) % 200_000) as u32).collect();
+
+    // 1. Reference: MAX_BATCH chunks (128 + 128 + 64)
+    let mut s_ref = gpu.session(400).unwrap();
+    let want = gpu.forward(&mut s_ref, &tokens, true).unwrap().unwrap();
+    assert!(want.iter().all(|v| v.is_finite()), "non-finite logits from CHRKVC1");
+
+    // 2. Irregular batch sizes crossing every boundary (sinks=16, compressed=144, HOT_RING=256)
+    let mut s_irr = gpu.session(400).unwrap();
+    let mut at = 0;
+    let sizes = [5usize, 13, 1, 29, 64, 3, 41, 17, 1, 73, 19, 11, 47];
+    let mut got_irr = None;
+    for &sz in sizes.iter().cycle() {
+        if at >= tokens.len() {
+            break;
+        }
+        let n = sz.min(tokens.len() - at);
+        let last = at + n == tokens.len();
+        got_irr = gpu.forward(&mut s_irr, &tokens[at..at + n], last).unwrap();
+        at += n;
+    }
+    let got_irr = got_irr.unwrap();
+    let max_diff_irr = want
+        .iter()
+        .zip(&got_irr)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        got_irr == want,
+        "CHRKVC1 irregular batches differed from MAX_BATCH (max_diff={max_diff_irr:.3e})"
+    );
+
+    // 3. Single-token tail across HOT_RING wrap (250..320) + undo + checkpoint/rewind!
+    let mut s_rw = gpu.session(400).unwrap();
+    gpu.forward(&mut s_rw, &tokens[..250], false).unwrap();
+    let cp = gpu.checkpoint(&s_rw);
+    // Detour past HOT_RING wrap to overwrite hot ring slots, then rewind!
+    let detour: Vec<u32> = (0..60).map(|i| (i * 97 + 1234) % 200_000).collect();
+    gpu.forward(&mut s_rw, &detour, false).unwrap();
+    gpu.undo(&mut s_rw, 5);
+    gpu.rewind(&mut s_rw, &cp);
+    // Now read 250..310 in small batches with an undo, then 310..320 one token at a time!
+    gpu.forward(&mut s_rw, &tokens[250..290], false).unwrap();
+    gpu.forward(&mut s_rw, &[tokens[290], tokens[291], 42, 43, 44], false)
+        .unwrap();
+    gpu.undo(&mut s_rw, 3);
+    gpu.forward(&mut s_rw, &tokens[292..310], false).unwrap();
+    let mut got_rw = None;
+    for (idx, &tok) in tokens[310..].iter().enumerate() {
+        got_rw = gpu.forward(&mut s_rw, &[tok], idx + 1 == 10).unwrap();
+    }
+    let got_rw = got_rw.unwrap();
+    let max_diff_rw = want
+        .iter()
+        .zip(&got_rw)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        got_rw == want,
+        "CHRKVC1 checkpoint/rewind/undo/single-token differed (max_diff={max_diff_rw:.3e})"
+    );
+
+    // 4. Restart the session and verify bit-exact reuse from position 0 (used by server slots).
+    gpu.restart(&mut s_rw);
+    let got_restart = gpu.forward(&mut s_rw, &tokens, true).unwrap().unwrap();
+    assert!(got_restart == want, "CHRKVC1 restart differed from fresh session");
+}

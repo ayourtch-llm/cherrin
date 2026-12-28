@@ -229,7 +229,7 @@ impl GpuModel<'_> {
                 let start = (copies[bank] as usize + session.undone * len) * 4;
                 out.push((Source::History, start..start + PAST * len * 4));
             }
-            if layers == Layers::Sliding && is_full(i) {
+            if layers == Layers::Sliding && is_full(i) && !session.has_kv_codec() {
                 continue;
             }
             let (bank, start, capacity) = session.cache_run(run);
@@ -238,6 +238,15 @@ impl GpuModel<'_> {
             } else {
                 Source::Sliding(bank)
             };
+            if is_full(i) && session.has_kv_codec() {
+                // Full-run hot buffers are tiny fixed FP16 rings (~1.09 MB/run) that get overwritten
+                // after HOT_RING tokens, so checkpoints save the whole hot buffer to make rewind exact.
+                if header.position > 0 {
+                    let total_bytes = capacity * KvFormat::Bits16.entry_len();
+                    out.push((source, start * 2..start * 2 + total_bytes));
+                }
+                continue;
+            }
             let tokens = header.position - header.kept(i)..header.position;
             let mut at = start * 2;
             for len in session.kv_format.of_layer(i).parts() {
@@ -257,6 +266,10 @@ impl GpuModel<'_> {
 
     /// Save the session as it was at a checkpoint that it could still [`rewind`](Self::rewind) to.
     pub fn save_at(&self, session: &GpuSession, checkpoint: &Checkpoint, path: &Path) -> Result<()> {
+        ensure!(
+            !session.has_kv_codec(),
+            "saving sessions to disk with --kv-codec is not supported yet; use --kv-bits 8 or 16 for saved sessions"
+        );
         assert!(checkpoint.position <= session.position, "can't go forward");
         // Files have no gaps.
         ensure!(

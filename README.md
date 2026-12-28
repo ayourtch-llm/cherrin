@@ -130,6 +130,8 @@ cargo run --release -- adapter distill --context spec.txt --data queries.jsonl -
 cargo run --release -- engram build --data facts.jsonl -o mem.engram                # one-shot zero-backprop Engram
 cargo run --release -- --engram mem.engram chat "What port does Hyperion use?"      # host-mmap Engram recall
 cargo run --release -- --lua chat "Compute 987654321 * 123456789 using Lua"         # inline sandboxed Lua 5.4
+cargo run --release -- kv-codec inspect cherrin-kv3k.codec                          # inspect CHRKVC1 KV codec
+cargo run --release -- --kv-codec cherrin-kv3k.codec serve --context 262144         # 256K ctx in ~6.4 GB VRAM
 ```
 
 ## Letting it work on a task
@@ -204,6 +206,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local ANTHROPIC_MODEL
 | `--context` (`-c`) | `32768` | Most tokens in a prompt and its reply. Takes 32 KB of memory per token, or 17 KB with `--kv-bits 8`. Neutrino-2 was released for up to 131072. More is accepted with a warning, up to about 256,000, or 504,000 with `--kv-bits 8`, and is untested. |
 | `--forget` | off | Keep about this many tokens in view and forget the oldest, see below. |
 | `--kv-bits` | `16` | `16` (FP16), `8` (8-bit full layers, about half the memory at long contexts), or `8-all` (8-bit across all 48 full + sliding runs: saves ~91 MB RAM/slot and ~37% disk cache on 3K sessions vs. `8`). Also works with the other commands. |
+| `--kv-codec` | off | Clean-room `CHRKVC1` cross-layer int4 KV codec file (`3.0 KB/tok` vs `32 KB/tok` FP16 / `16.25 KB/tok` `K8/V8`), enabling 256K+ context on 12 GB GPUs with bit-identical batching/rewind. Works on both Metal and CUDA (`Neutrino-2`/`Cherrin` and `Majorana-1`). |
 | `--slots` | `1` | Conversations to keep in memory. They take turns, so a short request needn't wait for a long one, but both get slower meanwhile. Each takes the memory of a whole context. |
 | `--cache` | off | A folder for conversations, so that they needn't be read again. They aren't encrypted. |
 | `--cache-size` | `10` | Most gigabytes to keep there. The least recently used go first. |
@@ -492,6 +495,33 @@ cargo test --test lua
 cargo test --release --test lua -- --ignored --nocapture
 ```
 
+## CPU-side HashMem suffix drafter (`--corpus-draft`, `CpuDrafter`)
+
+Cherrin includes a zero-VRAM, bit-identical **HashMem-inspired rolling-suffix speculative drafter**
+(`src/suffix_mem.rs`, implementing the generic `cherrin::guess::CpuDrafter` trait) that runs on the CPU in
+microseconds and stacks cleanly alongside both prompt repetition matching and the neural draft head:
+
+- **Two-tier lookup**: verified verbatim long-suffix spans (`L ∈ {16, 12, 8, 6}`) plus a compact inline top-4
+  statistical cumulative-probability rollout (`L ∈ {5, 4, 3}`, `SURE = 0.5`).
+- **Automatic for OpenAI/Anthropic `serve` clients**: every server slot automatically maintains a private,
+  bounded per-slot `SuffixDrafter` indexing prompts, tool outputs, and replies across turns (zero cross-client
+  leakage; survives client-side history compaction and `--forget`), and optionally loads a shared read-only codebase
+  or docs index via `--corpus-draft <FILE.csm|DIR>` (pass `--corpus-draft off` to disable).
+- **Automatic for `cherrin agent`**: indexes the workspace's text/source files in ~150 ms at startup (up to 4 MiB)
+  and live-ingests every tool result and assistant turn.
+- **Pluggable library API**: implement `cherrin::guess::CpuDrafter` (`draft` + optional `ingest`) and pass it to
+  `Worker::with_corpus_drafter` or `guess::next_with_corpus` to plug in any custom CPU drafter (AST/LSP, prefix
+  trie, external pipe) with guaranteed bit-identical verification.
+
+```sh
+# Pre-build and inspect a reusable CHRCSM01 codebase index (~0.5 s for 440K tokens)
+cargo run --release -- suffix-index build -o repo.csm src tests docs
+cargo run --release -- suffix-index inspect repo.csm
+
+# Serve OpenAI/Anthropic APIs with a shared repo index + per-slot live session/tool-result drafting
+cargo run --release -- --corpus-draft repo.csm serve --kv-bits 8 --context 65536
+```
+
 ## Reproducible long-context & agentic benchmarks (`tools/bench_agentic.py`)
 
 `tools/bench_agentic.py` mechanically evaluates any model file (`cherrin-a1`, `cherrin-a2-p1`, `neutrino-2`,
@@ -529,4 +559,57 @@ python3 tools/bench_agentic.py --models cherrin-a1 neutrino-2 majorana-1 --json-
 
 # 4. Run only the 5 agentic coding tasks with explicit weight paths
 python3 tools/bench_agentic.py --part b --models a2p1=/path/to/cherrin-a2-p1.weights
+```
+
+## Cross-layer int4 KV cache codec (`CHRKVC1`, `--kv-codec`)
+
+Cherrin includes a clean-room Apache-2.0 cross-layer int4 KV cache codec (`src/kv_codec.rs`) that exploits
+`inkling2_loop`'s looped full-attention structure (8 full-attention runs across 4 physical layers: `L05`, `L11 × 3`,
+`L17 × 3`, `L23`) to compress full-attention KV from `32 KB/tok` (FP16) or `16.25 KB/tok` (`--kv-bits 8`) down to
+**`3.0 KB/tok` (`10.67×` vs FP16, `5.42×` vs `K8/V8`)** while keeping the first `16` sink tokens and latest `128`
+recent tokens in exact FP16:
+
+- **Single-pass folded GPU attention**: queries are folded once into each group's latent space
+  ($\tilde{q} = \frac{1}{\sqrt{128}} W_K^\top q$), and online softmax runs directly over packed symmetric half-integer
+  int4 codes (`{-7.5 .. +7.5}`) using FP16→FP32 Tensor Cores (`mma.sync.m16n8k16` on CUDA `sm_80+`, scalar fallback on
+  older GPUs) and `simdgroup_matrix` on Apple Metal, unfolding $W_V$ only once after merging splits.
+- **0-ULP bit-exact batching & rewind**: verified bit-identical across `MAX_BATCH`, irregular splits, single-token
+  steps, `undo`, `checkpoint`/`rewind`, and slot `restart` on both CUDA and Metal (`kv_codec_batches_and_rewind_are_bit_exact`).
+- **Model-agnostic across the family**: a single `cherrin-kv3k.codec` (`117.5 MB` FP16 weights, ranks
+  `[1024, 2048, 2048, 1024]`) calibrated on one `inkling2_loop` checkpoint transfers zero-shot across `Cherrin-A1`,
+  `Neutrino-2`, and `Majorana-1`.
+
+### Verified memory, throughput & 3-needle exact recall (`tools/bench_kv_codec.py`)
+
+| Hardware | Mode | Context | Memory | Prompt / Decode | Needles |
+|---|---|---:|---:|---:|:---:|
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-bits 8` | `65,536` | `6,527 MiB` VRAM | `261` / `58 tok/s` (`59K` tok) | `6/6` |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`3.0 KB/tok`) | `65,536` | `5,827 MiB` VRAM | `106` / `31 tok/s` (`59K` tok) | `6/6` |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`3.0 KB/tok`) | **`262,144`** | **`6,403 MiB` VRAM** | `106` / `31 tok/s` (`59K` tok) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-bits 8` | `32,768` | `748 MiB` RSS | `114` / `29 tok/s` (`17K` tok) | `6/6` |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-codec` (`3.0 KB/tok`) | `32,768` | `673 MiB` RSS | `47` / `15 tok/s` (`17K` tok) | `6/6` |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-codec` (`3.0 KB/tok`) | **`262,144`** | **`792 MiB` RSS** | `47` / `15 tok/s` (`17K` tok) | **`6/6`** |
+
+On a 12 GB RTX 3060, `CHRKVC1` fits a **`262,144`-token (256K)** context in **`6,403 MiB` VRAM** — less than
+`--kv-bits 8` needs at `64K` (`6,527 MiB`).
+
+### Calibrating, inspecting, and benchmarking a codec
+
+```sh
+# 1. Capture ~32K tokens of exact FP16 KV into a saved session
+cargo run --release -- read --kv-bits 16 --save kv_calib.session corpus.txt
+
+# 2. Calibrate a 3.0 KB/tok CHRKVC1 codec (~18 s on a single GPU; pure PyTorch/NumPy linear algebra)
+python3 tools/calibrate_kv_codec.py --session kv_calib.session --out cherrin-kv3k.codec
+
+# 3. Inspect layout, ranks, and per-token byte budget
+cargo run --release -- kv-codec inspect cherrin-kv3k.codec
+
+# 4. Run the reproducible 3-needle + memory + throughput benchmark (Mac Metal or Linux CUDA)
+python3 tools/bench_kv_codec.py --codec cherrin-kv3k.codec --target-chars 45000
+# Or 59K tokens on a 12 GB NVIDIA GPU:
+python3 tools/bench_kv_codec.py --codec cherrin-kv3k.codec --target-chars 162000 --modes k8v8:65536,codec:65536,codec:262144
+
+# 5. Serve with 256K context
+cargo run --release -- serve --kv-codec cherrin-kv3k.codec --context 262144
 ```

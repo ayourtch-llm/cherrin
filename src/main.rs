@@ -28,13 +28,14 @@ use cherrin::{
     engram::{self, EngramBuilder, EngramConfig},
     expert,
     gguf::Gguf,
-    guess,
+    guess::{self, CpuDrafter},
     lua_vm::{self, LuaRuntime},
     model::{Model, Session, Weights, majorana::MajoranaModel},
     models::{self, DEFAULT_MODELS_DIR, DRAFT_REL, KnownModel, VISION_REL},
     pick,
     pick::Candidate,
     reference::Reference,
+    suffix_mem::{DEFAULT_DIR_MAX_BYTES, SuffixDrafter},
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use cherrin::{
@@ -189,9 +190,17 @@ struct Cli {
     #[arg(long, global = true, value_parser = parse_kv_bits, value_name = "16|8|8-all")]
     kv_bits: Option<KvChoice>,
 
+    /// Clean-room `CHRKVC1` cross-layer int4 KV codec file for full-attention layers.
+    #[arg(long, global = true, env = "CHERRIN_KV_CODEC", value_name = "FILE")]
+    kv_codec: Option<PathBuf>,
+
     /// Speculative draft / MTP head weights, or `off` to disable.
     #[arg(long, alias = "mtp", global = true, env = "CHERRIN_DRAFT", value_name = "FILE|off")]
     draft: Option<OsString>,
+
+    /// HashMem rolling-suffix corpus drafter (`.csm` index, source directory/file, or `off`).
+    #[arg(long, global = true, env = "CHERRIN_CORPUS_DRAFT", value_name = "PATH|off")]
+    corpus_draft: Option<OsString>,
 
     /// LoRA adapter cartridge (`CHRLORA1`) to compose additively, optionally with `:SCALE` (repeatable).
     #[arg(long = "adapter", global = true, value_name = "FILE[:SCALE]")]
@@ -303,6 +312,45 @@ enum Command {
     /// Inspect or build `CHRENGR1` CPU-`mmap` Engram memory cartridges.
     #[command(subcommand)]
     Engram(EngramCommand),
+
+    /// Build or inspect `CHRCSM01` HashMem rolling-suffix corpus drafter indexes.
+    #[command(subcommand)]
+    SuffixIndex(SuffixIndexCommand),
+
+    /// Inspect `CHRKVC1` cross-layer int4 KV codec files.
+    #[command(subcommand)]
+    KvCodec(KvCodecCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum KvCodecCommand {
+    /// Print header, group ranks, footprint, and calibration metadata of a `CHRKVC1` codec file.
+    Inspect {
+        /// Path to the `.codec` file.
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SuffixIndexCommand {
+    /// Build a `CHRCSM01` suffix-drafter index from one or more source files or directories.
+    Build {
+        /// Output `.csm` index path.
+        #[arg(short, long, value_name = "FILE")]
+        out: PathBuf,
+        /// Maximum source bytes to index (default: 32 MiB).
+        #[arg(long, default_value_t = 32 * 1024 * 1024)]
+        max_bytes: usize,
+        /// Input text/source files or directories to index.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+
+    /// Inspect a `CHRCSM01` suffix-drafter index.
+    Inspect {
+        /// Path to the `.csm` index file.
+        path: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -746,6 +794,19 @@ fn main() -> Result<()> {
         Command::Engram(EngramCommand::Sleep(args)) if args.replay.is_none() => {
             return engram_sleep_offline(args);
         }
+        Command::SuffixIndex(SuffixIndexCommand::Inspect { path }) => return suffix_index_inspect(path),
+        Command::KvCodec(KvCodecCommand::Inspect { path }) => return cherrin::kv_codec::inspect(path),
+        Command::SuffixIndex(SuffixIndexCommand::Build { out, max_bytes, inputs }) => {
+            let tok_path = cli.tokenizer.clone().unwrap_or_else(|| {
+                let p = cli.models_dir.join(models::TOKENIZER_REL);
+                if p.is_file() {
+                    p
+                } else {
+                    PathBuf::from(models::LEGACY_MODELS_DIR).join(models::TOKENIZER_REL)
+                }
+            });
+            return suffix_index_build(&tok_path, out, *max_bytes, inputs);
+        }
         _ => {}
     }
 
@@ -756,11 +817,12 @@ fn main() -> Result<()> {
     {
         ensure!(
             cli.kv_bits.is_none()
+                && cli.kv_codec.is_none()
                 && cli.draft.is_none()
                 && cli.adapters.is_empty()
                 && cli.engrams.is_empty()
                 && !cli.lua,
-            "--kv-bits, --draft, --adapter, --engram and --lua are for the model here, but a remote server URL is set"
+            "--kv-bits, --kv-codec, --draft, --adapter, --engram and --lua are for the model here, but a remote server URL is set"
         );
         let key = args.api_key.clone().filter(|k| !k.is_empty());
         let model = args.model_name.clone().filter(|m| !m.is_empty());
@@ -811,6 +873,21 @@ fn main() -> Result<()> {
         })
         .collect::<Result<_>>()?;
     let tokenizer_path = models::resolve_tokenizer(cli.tokenizer.as_deref(), &model_path, &cli.models_dir);
+    let kv_codec = cli
+        .kv_codec
+        .as_ref()
+        .map(|p| {
+            let loaded = cherrin::kv_codec::KvCodec::load(p)?;
+            anyhow::Ok((p.clone(), loaded))
+        })
+        .transpose()?;
+    if kv_codec.is_some() {
+        ensure!(
+            cli.device == Device::Gpu,
+            "--kv-codec currently requires GPU execution (--device gpu)"
+        );
+    }
+
     let setup = Setup {
         weights: &weights,
         model_path: &model_path,
@@ -822,7 +899,9 @@ fn main() -> Result<()> {
         adapters: &adapters,
         engrams: &engrams,
         lua: cli.lua,
+        corpus_draft: cli.corpus_draft.as_deref(),
         kv_bits: cli.kv_bits,
+        kv_codec: kv_codec.as_ref().map(|(p, c)| (p.as_path(), c)),
         device: cli.device,
         forget: None,
     };
@@ -878,7 +957,9 @@ fn main() -> Result<()> {
         Command::GpuCheck { prompt } => gpu_check(setup, &prompt),
         Command::Score { path, start, count } => score(setup, &path, start, count),
         Command::Adapter(AdapterCommand::Inspect { .. } | AdapterCommand::Compose { .. })
-        | Command::Engram(EngramCommand::Inspect { .. }) => {
+        | Command::Engram(EngramCommand::Inspect { .. })
+        | Command::SuffixIndex(_)
+        | Command::KvCodec(_) => {
             unreachable!("handled above")
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -914,8 +995,13 @@ struct Setup<'a> {
     engrams: &'a [(PathBuf, Container, f32)],
     /// Whether the inline sandboxed Lua 5.4 coprocessor (`--lua`) is enabled.
     lua: bool,
+    /// Optional HashMem rolling-suffix corpus drafter (`--corpus-draft <PATH|off>`).
+    corpus_draft: Option<&'a OsStr>,
     /// Requested KV cache format, if given.
     kv_bits: Option<KvChoice>,
+    /// Optional `CHRKVC1` cross-layer int4 KV codec for full-attention layers.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    kv_codec: Option<(&'a Path, &'a cherrin::kv_codec::KvCodec)>,
     /// Requested execution device.
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     device: Device,
@@ -977,6 +1063,9 @@ impl<'a> Setup<'a> {
         if self.lua {
             eprintln!("[loading] lua:       sandboxed Lua 5.4 (inline <|lua|>)");
         }
+        if let Some((path, codec)) = self.kv_codec {
+            eprintln!("[loading] kv-codec:  {} ({})", path.display(), codec.summary());
+        }
         if let Some(vision) = vision {
             match vision {
                 Some((path, on_gpu)) => {
@@ -996,6 +1085,9 @@ impl<'a> Setup<'a> {
         if let Some(choice) = self.kv_bits {
             gpu.kv_format = choice.to_format();
         }
+        if let Some((_, codec)) = self.kv_codec {
+            gpu.set_kv_codec(codec)?;
+        }
         gpu.forget = self.forget;
         Ok(gpu)
     }
@@ -1008,6 +1100,9 @@ impl<'a> Setup<'a> {
         }
         if let Some(choice) = self.kv_bits {
             gpu.kv_format = choice.to_format();
+        }
+        if let Some((_, codec)) = self.kv_codec {
+            gpu.set_kv_codec(codec)?;
         }
         gpu.forget = self.forget;
         Ok(gpu)
@@ -1097,16 +1192,16 @@ impl Engine<'_> {
     }
 
     /// Guess what follows `tokens`, of which the last hasn't been read yet.
-    fn guess(&mut self, tokens: &[u32], most: usize) -> Result<Vec<u32>> {
+    fn guess(&mut self, tokens: &[u32], most: usize, corpora: &[&dyn CpuDrafter]) -> Result<Vec<u32>> {
         match self {
-            Self::Cpu(model, session) => {
-                guess::next_on_cpu(tokens, most, |next, most, sure| model.draft(session, next, most, sure))
-            }
-            Self::MajoranaCpu(..) => guess::next_on_cpu(tokens, most, |_, _, _| Ok(None)),
+            Self::Cpu(model, session) => guess::next_on_cpu_with_corpus(tokens, most, corpora, |next, most, sure| {
+                model.draft(session, next, most, sure)
+            }),
+            Self::MajoranaCpu(..) => guess::next_on_cpu_with_corpus(tokens, most, corpora, |_, _, _| Ok(None)),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Self::Gpu(model, session) => {
-                guess::next(tokens, most, |next, most, sure| model.draft(session, next, most, sure))
-            }
+            Self::Gpu(model, session) => guess::next_with_corpus(tokens, most, corpora, |next, most, sure| {
+                model.draft(session, next, most, sure)
+            }),
         }
     }
 
@@ -1396,6 +1491,7 @@ fn serve(setup: Setup, args: &ServeArgs) -> Result<()> {
         None => None,
     };
     let tokenizer_for_learn = tokenizer.clone();
+    let (corpus_drafter, session_draft_enabled) = resolve_corpus_drafter(setup.corpus_draft, None, &tokenizer)?;
     let run_server = |gpu: &GpuModel| -> Result<()> {
         let sees = vision.is_some();
         let worker = |_| {
@@ -1412,7 +1508,9 @@ fn serve(setup: Setup, args: &ServeArgs) -> Result<()> {
             anyhow::Ok(
                 server::worker::Worker::new(state, store.clone())
                     .with_loop_guard(!args.no_loop_guard)
-                    .with_lua(lua_runtime.clone()),
+                    .with_lua(lua_runtime.clone())
+                    .with_session_draft(session_draft_enabled)
+                    .with_corpus_drafter(corpus_drafter.clone()),
             )
         };
         let metrics = server::Metrics::new();
@@ -1673,6 +1771,8 @@ fn agent(model: Result<Setup, Remote>, args: &AgentArgs) -> Result<()> {
     setup.print_loaded(None);
     let tokenizer = setup.tokenizer()?;
     let lua_runtime = setup.lua.then(|| LuaRuntime::new(Arc::new(tokenizer.clone())));
+    let auto_dir = setup.auto_discover.then_some(args.dir.as_path());
+    let (corpus_drafter, session_draft_enabled) = resolve_corpus_drafter(setup.corpus_draft, auto_dir, &tokenizer)?;
     let codec = Codec::new(tokenizer)?;
     let store = args
         .cache
@@ -1707,7 +1807,9 @@ fn agent(model: Result<Setup, Remote>, args: &AgentArgs) -> Result<()> {
         let model = Local {
             worker: server::worker::Worker::new(state, store.clone())
                 .with_loop_guard(!args.no_loop_guard)
-                .with_lua(lua_runtime.clone()),
+                .with_lua(lua_runtime.clone())
+                .with_session_draft(session_draft_enabled)
+                .with_corpus_drafter(corpus_drafter.clone()),
             codec: &codec,
             context: longest,
             sampling_defaults,
@@ -1804,6 +1906,7 @@ fn chat_command(setup: Setup, args: &ChatArgs) -> Result<()> {
         let text_turn = format!("<|message_user|><|content_text|>{}<|end_message|>", args.message);
         prompt_tokens.extend(encode(&text_turn)?);
 
+        let (corpus_drafter, _) = resolve_corpus_drafter(setup.corpus_draft, None, &tokenizer)?;
         return with_model(setup, |start| {
             generate_token_ids(
                 start,
@@ -1814,6 +1917,7 @@ fn chat_command(setup: Setup, args: &ChatArgs) -> Result<()> {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Some((&vision, vision_on_gpu)),
                 setup.lua,
+                corpus_drafter.as_deref(),
                 args.limit,
                 files,
             )
@@ -1861,13 +1965,32 @@ fn run(setup: Setup, prompt: &str, count: usize, files: Files) -> Result<()> {
         .encode(prompt, false)
         .map_err(|e| anyhow!("encoding prompt: {e}"))?;
     with_model(setup, |start| {
+        let (corpus_drafter, _) = resolve_corpus_drafter(setup.corpus_draft, None, &tokenizer)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            generate_token_ids(start, &tokenizer, encoded.get_ids(), &[], None, setup.lua, count, files)
+            generate_token_ids(
+                start,
+                &tokenizer,
+                encoded.get_ids(),
+                &[],
+                None,
+                setup.lua,
+                corpus_drafter.as_deref(),
+                count,
+                files,
+            )
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            generate_token_ids(start, &tokenizer, encoded.get_ids(), setup.lua, count, files)
+            generate_token_ids(
+                start,
+                &tokenizer,
+                encoded.get_ids(),
+                setup.lua,
+                corpus_drafter.as_deref(),
+                count,
+                files,
+            )
         }
     })
 }
@@ -1880,6 +2003,7 @@ fn generate_token_ids(
     #[cfg(any(target_os = "macos", target_os = "linux"))] pictures: &[(usize, &Picture)],
     #[cfg(any(target_os = "macos", target_os = "linux"))] vision: Option<(&Vision, bool)>,
     lua_enabled: bool,
+    corpus_drafter: Option<&dyn CpuDrafter>,
     count: usize,
     files: Files,
 ) -> Result<()> {
@@ -1927,13 +2051,14 @@ fn generate_token_ids(
     let (mut guesses, mut near) = (Vec::new(), Vec::from_iter(logits.map(|l| pick::near(&l, 0.0))));
     ensure!(count == 0 || !near.is_empty(), "the prompt is empty");
     let mut picked = Vec::new().into_iter();
+    let corpora_vec: Vec<&dyn CpuDrafter> = corpus_drafter.into_iter().collect();
     let mut lua = lua_enabled.then(|| LuaRuntime::new(Arc::new(tokenizer.clone())).interceptor());
     while made < count && !stopped {
         token = match picked.next() {
             Some(token) => token,
             None => {
                 if made > 0 {
-                    guesses = engine.guess(&known, count - made - 1)?;
+                    guesses = engine.guess(&known, count - made - 1, &corpora_vec)?;
                     near = engine.forward_near(&[&[token], &guesses[..]].concat(), 0.0)?;
                 }
                 let right = guess::check(&guesses, &near, |near| pick::best(near).0);
@@ -3014,9 +3139,103 @@ fn inspect_neutrino(c: &Container) -> Result<()> {
     Ok(())
 }
 
+fn resolve_corpus_drafter(
+    explicit: Option<&OsStr>,
+    auto_dir: Option<&Path>,
+    tokenizer: &Tokenizer,
+) -> Result<(Option<Arc<dyn CpuDrafter>>, bool)> {
+    if let Some(raw) = explicit {
+        if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+            return Ok((None, false));
+        }
+        let path = Path::new(raw);
+        let t0 = Instant::now();
+        let (drafter, stats) = SuffixDrafter::load_or_index(path, tokenizer, DEFAULT_DIR_MAX_BYTES * 8)?;
+        eprintln!(
+            "[loading] corpus:    {} ({} files, {} tokens, {:.2} s)",
+            path.display(),
+            stats.files,
+            stats.tokens,
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok((Some(Arc::new(drafter) as Arc<dyn CpuDrafter>), true));
+    }
+    if let Some(dir) = auto_dir {
+        let t0 = Instant::now();
+        let (drafter, stats) = SuffixDrafter::load_or_index(dir, tokenizer, DEFAULT_DIR_MAX_BYTES)?;
+        if !drafter.is_empty() {
+            eprintln!(
+                "[loading] corpus:    {} ({} files, {} tokens, {:.2} s)",
+                dir.display(),
+                stats.files,
+                stats.tokens,
+                t0.elapsed().as_secs_f64()
+            );
+            return Ok((Some(Arc::new(drafter) as Arc<dyn CpuDrafter>), true));
+        }
+    }
+    Ok((None, true))
+}
+
+fn suffix_index_build(tok_path: &Path, out: &Path, max_bytes: usize, inputs: &[PathBuf]) -> Result<()> {
+    let tokenizer =
+        Tokenizer::from_file(tok_path).map_err(|e| anyhow!("loading tokenizer {}: {e}", tok_path.display()))?;
+    let t0 = Instant::now();
+    let mut drafter = SuffixDrafter::default();
+    let mut files = 0usize;
+    let mut bytes = 0usize;
+    for input in inputs {
+        if bytes >= max_bytes {
+            break;
+        }
+        let s = drafter.ingest_path(input, &tokenizer, max_bytes - bytes)?;
+        files += s.files;
+        bytes += s.bytes;
+    }
+    drafter.save(out)?;
+    eprintln!(
+        "Built {} ({} files, {:.2} MiB source -> {} tokens, {} verbatim + {} stat entries) in {:.2} s",
+        out.display(),
+        files,
+        bytes as f64 / (1024.0 * 1024.0),
+        drafter.token_count(),
+        drafter.verbatim_entries(),
+        drafter.stat_entries(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn suffix_index_inspect(path: &Path) -> Result<()> {
+    let d = SuffixDrafter::load(path)?;
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    println!("path:             {}", path.display());
+    println!("file_bytes:       {size}");
+    println!("indexed_tokens:   {}", d.token_count());
+    println!("verbatim_entries: {}", d.verbatim_entries());
+    println!("stat_entries:     {}", d.stat_entries());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_parses_corpus_draft_and_suffix_index() {
+        let a = Cli::try_parse_from(["cherrin", "--corpus-draft", "src/", "serve"]).unwrap();
+        assert_eq!(a.corpus_draft.as_deref(), Some(OsStr::new("src/")));
+        let b = Cli::try_parse_from(["cherrin", "suffix-index", "build", "-o", "repo.csm", "src"]).unwrap();
+        assert!(matches!(
+            b.command,
+            Some(Command::SuffixIndex(SuffixIndexCommand::Build { .. }))
+        ));
+        let c = Cli::try_parse_from(["cherrin", "suffix-index", "inspect", "repo.csm"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::SuffixIndex(SuffixIndexCommand::Inspect { .. }))
+        ));
+    }
 
     #[test]
     fn cli_defaults_to_inspect() {

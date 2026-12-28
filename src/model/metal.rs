@@ -602,6 +602,112 @@ struct Pipelines {
     vision_attend: Pipeline,
     vision_add_scaled: Pipeline,
     apply_engram: Pipeline,
+    kv_codec_encode: Pipeline,
+    kv_codec_fold_q: Pipeline,
+    kv_codec_attend_2k: Pipeline,
+    kv_codec_attend_4k: Pipeline,
+    kv_codec_finish: Pipeline,
+}
+
+const KVC_SPLITS: usize = 16;
+const KVC_CHUNK: usize = 8;
+
+#[repr(C)]
+struct KvCodecEncode {
+    enc_off: u32,
+    bias_off: u32,
+    rank: u32,
+    n_runs: u32,
+    cache_k: [u32; 3],
+    cache_v: [u32; 3],
+    start_pos: u32,
+    sinks: u32,
+    count: u32,
+}
+
+#[repr(C)]
+struct KvCodecFoldQ {
+    q: u32,
+    first_tok: u32,
+    wk_off: u32,
+    mu_k_off: u32,
+    rank: u32,
+    chunk: u32,
+    q_tilde: u32,
+    b_mean: u32,
+}
+
+#[repr(C)]
+struct KvCodecAttend {
+    rel: u32,
+    profiles: u32,
+    first_tok: u32,
+    position: u32,
+    sinks: u32,
+    recent: u32,
+    rank: u32,
+    total_rows: u32,
+    q_tilde: u32,
+    b_mean: u32,
+    scores: u32,
+    sums: u32,
+}
+
+#[repr(C)]
+struct KvCodecFinish {
+    q: u32,
+    rel: u32,
+    sinks_act: u32,
+    gate: u32,
+    profiles: u32,
+    cache_k: u32,
+    cache_v: u32,
+    wv_off: u32,
+    mu_v_off: u32,
+    first_tok: u32,
+    position: u32,
+    sinks: u32,
+    recent: u32,
+    rank: u32,
+    scores: u32,
+    sums: u32,
+    out: u32,
+}
+
+struct MetalKvCodecGroup {
+    enc_off: u32,
+    bias_off: u32,
+    rank: usize,
+    runs: Vec<usize>,
+}
+
+struct MetalKvCodecRun {
+    group: usize,
+    rank: usize,
+    wk_off: u32,
+    wv_off: u32,
+    mu_k_off: u32,
+    mu_v_off: u32,
+}
+
+struct MetalKvCodec {
+    sinks: usize,
+    recent: usize,
+    max_rank: usize,
+    hot_capacity: usize,
+    halves: Buffer,
+    floats: Buffer,
+    groups: Vec<MetalKvCodecGroup>,
+    runs: [MetalKvCodecRun; crate::kv_codec::FULL_RUNS_COUNT],
+}
+
+struct MetalKvCodecSession {
+    codes: [Buffer; crate::kv_codec::NUM_GROUPS],
+    scratch: Buffer,
+    q_tilde_off: u32,
+    b_mean_off: u32,
+    scores_off: u32,
+    sums_off: u32,
 }
 
 #[repr(C)]
@@ -647,6 +753,7 @@ pub struct GpuModel<'a> {
     layout: Layout,
     draft: Option<Draft<'a>>,
     engrams: Vec<(crate::engram::EngramSource<'a>, f32)>,
+    kv_codec: Option<MetalKvCodec>,
 }
 
 /// Everything remembered about the tokens seen so far, in GPU memory.
@@ -682,6 +789,8 @@ pub struct GpuSession {
     engram_buf: Option<Buffer>,
     /// Trailing token IDs for bit-identical N-gram lookups across batches, `undo`, and checkpoints.
     recent_tokens: crate::engram::TokenTape,
+    /// Packed int4 full-attention code bank + scratch buffer when `--kv-codec` is active.
+    kv_codec: Option<MetalKvCodecSession>,
 }
 
 impl GpuSession {
@@ -697,6 +806,10 @@ impl GpuSession {
 
     pub fn kv_format(&self) -> KvFormat {
         self.kv_format
+    }
+
+    pub(super) fn has_kv_codec(&self) -> bool {
+        self.kv_codec.is_some()
     }
 
     pub(super) fn cache_run(&self, run: usize) -> (usize, usize, usize) {
@@ -875,6 +988,11 @@ impl<'a> GpuModel<'a> {
             vision_attend: build("vision_attend")?,
             vision_add_scaled: build("vision_add_scaled")?,
             apply_engram: build("apply_engram")?,
+            kv_codec_encode: build("kv_codec_encode")?,
+            kv_codec_fold_q: build("kv_codec_fold_q")?,
+            kv_codec_attend_2k: build("kv_codec_attend_2k")?,
+            kv_codec_attend_4k: build("kv_codec_attend_4k")?,
+            kv_codec_finish: build("kv_codec_finish")?,
         })
     }
 
@@ -988,6 +1106,7 @@ impl<'a> GpuModel<'a> {
             row_of_token,
             layout,
             engrams,
+            kv_codec: None,
         })
     }
 
@@ -1223,6 +1342,7 @@ impl<'a> GpuModel<'a> {
             row_of_token,
             layout,
             engrams: Vec::new(),
+            kv_codec: None,
         })
     }
 
@@ -1421,21 +1541,89 @@ impl<'a> GpuModel<'a> {
         self.session_with(context, EXTENT, SLIDING_RING, self.kv_format)
     }
 
+    /// Attach a clean-room `CHRKVC1` cross-layer int4 KV codec for all full-attention runs.
+    /// Must be called before creating sessions; combines cleanly with both Neutrino-2 and Majorana-1.
+    pub fn set_kv_codec(&mut self, codec: &crate::kv_codec::KvCodec) -> Result<()> {
+        ensure!(
+            codec.max_rank() <= 4096,
+            "CHRKVC1 rank {} exceeds GPU kernel maximum (4096)",
+            codec.max_rank()
+        );
+        let mut h_words: Vec<u16> = Vec::new();
+        let mut f_words: Vec<f32> = Vec::new();
+        let mut groups = Vec::with_capacity(codec.groups.len());
+        for gc in &codec.groups {
+            let enc_off = u32::try_from(h_words.len()).context("KV codec halves buffer overflow")?;
+            h_words.extend_from_slice(&gc.enc_f16);
+            let bias_off = u32::try_from(f_words.len()).context("KV codec floats buffer overflow")?;
+            f_words.extend_from_slice(&gc.enc_bias);
+            groups.push(MetalKvCodecGroup {
+                enc_off,
+                bias_off,
+                rank: gc.rank,
+                runs: gc.runs.clone(),
+            });
+        }
+        let mut runs_opt: [Option<MetalKvCodecRun>; crate::kv_codec::FULL_RUNS_COUNT] = std::array::from_fn(|_| None);
+        for (fi, rd) in codec.runs.iter().enumerate() {
+            let wk_off = u32::try_from(h_words.len()).context("KV codec halves buffer overflow")?;
+            h_words.extend_from_slice(&rd.wk_f16);
+            let wv_off = u32::try_from(h_words.len()).context("KV codec halves buffer overflow")?;
+            h_words.extend_from_slice(&rd.wv_f16);
+            let mu_k_off = u32::try_from(f_words.len()).context("KV codec floats buffer overflow")?;
+            f_words.extend_from_slice(&rd.mu_k);
+            let mu_v_off = u32::try_from(f_words.len()).context("KV codec floats buffer overflow")?;
+            f_words.extend_from_slice(&rd.mu_v);
+            runs_opt[fi] = Some(MetalKvCodecRun {
+                group: rd.group,
+                rank: rd.rank,
+                wk_off,
+                wv_off,
+                mu_k_off,
+                mu_v_off,
+            });
+        }
+        let halves = self.gpu.upload(&h_words)?;
+        let floats = self.gpu.upload(&f_words)?;
+        self.fingerprint ^= codec.fingerprint();
+        self.kv_codec = Some(MetalKvCodec {
+            sinks: codec.sinks,
+            recent: codec.recent,
+            max_rank: codec.max_rank(),
+            hot_capacity: codec.hot_capacity(),
+            halves,
+            floats,
+            groups,
+            runs: runs_opt.map(|o| o.expect("all 8 full runs present")),
+        });
+        Ok(())
+    }
+
     /// `window` is how many tokens sliding layers see, and `ring` how many they store.
     fn session_with(&self, context: usize, window: usize, ring: usize, kv_format: KvFormat) -> Result<GpuSession> {
         ensure!(context > 0 && window <= ring, "invalid session size");
+        if self.kv_codec.is_some() {
+            ensure!(
+                self.forget.is_none(),
+                "--kv-codec cannot be combined with --forget; --kv-codec already compresses full-attention KV"
+            );
+        }
         let mut capacities = Vec::with_capacity(RUNS);
         let mut run_lens = Vec::with_capacity(RUNS);
         for i in run_order() {
             // Sliding layers only need their window, used as a ring.
-            // Full ones read whole chunks.
-            let capacity = if is_full(i) {
-                context.next_multiple_of(CHUNK_KEYS)
+            // Full ones read whole chunks, or use the tiny exact hot ring when `--kv-codec` is active.
+            let (capacity, entry_bytes) = if is_full(i) {
+                if let Some(kc) = &self.kv_codec {
+                    (kc.hot_capacity, KvFormat::Bits16.entry_len())
+                } else {
+                    (context.next_multiple_of(CHUNK_KEYS), kv_format.of_layer(i).entry_len())
+                }
             } else {
-                context.min(ring)
+                (context.min(ring), kv_format.of_layer(i).entry_len())
             };
             let len = capacity
-                .checked_mul(kv_format.of_layer(i).entry_len() / 2)
+                .checked_mul(entry_bytes / 2)
                 .context("KV cache size overflows")?;
             capacities.push(u32::try_from(capacity).context("a context of this size is too long")?);
             run_lens.push(len);
@@ -1460,6 +1648,37 @@ impl<'a> GpuModel<'a> {
             .into_iter()
             .map(|halves| allocate(halves * 2))
             .collect::<Result<Vec<_>>>()?;
+        let kv_codec = if let Some(kc) = &self.kv_codec {
+            let mut codes_vec = Vec::with_capacity(crate::kv_codec::NUM_GROUPS);
+            for g in &kc.groups {
+                let bytes = context
+                    .checked_mul(g.rank / 2)
+                    .context("KV codec code bank size overflows")?;
+                codes_vec.push(allocate(bytes.max(64))?);
+            }
+            let codes: [Buffer; crate::kv_codec::NUM_GROUPS] = codes_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("unexpected KV codec group count"))?;
+            let q_tilde_len = KVC_CHUNK * HEADS * kc.max_rank;
+            let b_mean_len = KVC_CHUNK * HEADS;
+            let scores_len = KVC_CHUNK * HEADS * KVC_SPLITS * 2;
+            let sums_len = KVC_CHUNK * HEADS * KVC_SPLITS * kc.max_rank;
+            let q_tilde_off = 0u32;
+            let b_mean_off = q_tilde_len as u32;
+            let scores_off = b_mean_off + b_mean_len as u32;
+            let sums_off = scores_off + scores_len as u32;
+            let total_floats = sums_off as usize + sums_len;
+            Some(MetalKvCodecSession {
+                codes,
+                scratch: allocate(total_floats * 4)?,
+                q_tilde_off,
+                b_mean_off,
+                scores_off,
+                sums_off,
+            })
+        } else {
+            None
+        };
         Ok(GpuSession {
             pictures: Pictures::default(),
             position: 0,
@@ -1483,6 +1702,7 @@ impl<'a> GpuModel<'a> {
                 .then(|| allocate(self.engrams.len() * ENGRAM_SLOT_FLOATS * 4))
                 .transpose()?,
             recent_tokens: crate::engram::TokenTape::default(),
+            kv_codec,
         })
     }
 
@@ -1683,6 +1903,7 @@ impl<'a> GpuModel<'a> {
             if stop_after_run.is_some() {
                 return Ok(());
             }
+            self.encode_kv_codec_pack(encoder, session, tokens.len());
             if outputs > 0 {
                 self.encode_head(encoder, session, &last, tokens.len() - outputs, outputs)?;
                 if let Some(margin) = margin {
@@ -2002,6 +2223,14 @@ impl<'a> GpuModel<'a> {
         if let Some(engram_buf) = &session.engram_buf {
             // SAFETY: `engram_buf` outlives the command buffer wait below.
             unsafe { encoder.setBuffer_offset_atIndex(Some(engram_buf), 0, 7) };
+        }
+        if let (Some(kc), Some(kcs)) = (&self.kv_codec, &session.kv_codec) {
+            // SAFETY: `kc` and `kcs` buffers outlive the command buffer wait below.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(&kc.halves), 0, 16);
+                encoder.setBuffer_offset_atIndex(Some(&kc.floats), 0, 17);
+                encoder.setBuffer_offset_atIndex(Some(&kcs.scratch), 0, 19);
+            }
         }
         if let Some(maj) = &self.majorana {
             // SAFETY: `maj.gguf` and `maj.lut_buf` outlive the command buffer wait below.
@@ -2326,9 +2555,38 @@ impl<'a> GpuModel<'a> {
         let (bank, cache, capacity) = session.cache_at[run];
         // SAFETY: `session.cache` outlives the command buffer wait in `run`.
         unsafe { encoder.setBuffer_offset_atIndex(Some(&session.cache[bank]), 0, 12) };
-        let small = session.kv_format.of_layer(i) == KvFormat::Bits8;
-        // Where the batch reaches the next piece of the text, if it does.
-        let boundary = (session.position + 1).next_multiple_of(PIECE);
+        let use_codec = full && self.kv_codec.is_some() && session.kv_codec.is_some();
+        let small = if use_codec {
+            false
+        } else {
+            session.kv_format.of_layer(i) == KvFormat::Bits8
+        };
+        let (placed, boundary, first_entry, next_entry) = if let Some(kc) = self.kv_codec.as_ref().filter(|_| use_codec)
+        {
+            let pos = session.position;
+            let (first_e, bnd, next_e) = if pos < kc.sinks {
+                (pos, kc.sinks, kc.sinks + (kc.sinks % crate::kv_codec::HOT_RING))
+            } else {
+                let r0 = pos % crate::kv_codec::HOT_RING;
+                (kc.sinks + r0, pos + (crate::kv_codec::HOT_RING - r0), kc.sinks)
+            };
+            (1u32, bnd as u32, first_e as u32, next_e as u32)
+        } else if full {
+            let boundary = (session.position + 1).next_multiple_of(PIECE);
+            let next_entry = if boundary < session.position + tokens {
+                session.pieces.entry(boundary)
+            } else {
+                0
+            };
+            (
+                1u32,
+                boundary as u32,
+                session.pieces.entry(session.position) as u32,
+                next_entry as u32,
+            )
+        } else {
+            (0u32, 0u32, 0u32, 0u32)
+        };
         // Keys, then values, then the scales of each.
         let part_len = capacity * KV_DIM as u32 / if small { 2 } else { 1 };
         for (n, conv) in [at.k_conv, at.v_conv].into_iter().enumerate() {
@@ -2344,56 +2602,52 @@ impl<'a> GpuModel<'a> {
                 capacity,
                 small: u32::from(small),
                 scales: cache + 2 * part_len + (n * KV_HEADS) as u32 * capacity,
-                placed: u32::from(full),
-                boundary: boundary as u32,
-                first_entry: if full {
-                    session.pieces.entry(session.position) as u32
-                } else {
-                    0
-                },
-                next_entry: if full && boundary < session.position + tokens {
-                    session.pieces.entry(boundary) as u32
-                } else {
-                    0
-                },
+                placed,
+                boundary,
+                first_entry,
+                next_entry,
             };
             dispatch(encoder, &p.prepare_kv, &prepare, (tokens, 1), THREADS);
         }
         barrier(encoder);
 
-        let splits = if full { FULL_SPLITS } else { SLIDING_SPLITS };
-        let mut attend = Attend {
-            q: l.q,
-            rel: l.rel,
-            sinks: l.sinks,
-            gate: l.raw[2],
-            profiles: at.profiles,
-            cache,
-            capacity,
-            position,
-            window: if full { i32::MAX as u32 } else { session.window as u32 },
-            splits: splits as u32,
-            scores: l.scores,
-            sums: l.sums,
-            out: l.attended,
-            first: 0,
-            lists: list_len(session.context) as u32,
-        };
-        let (pipelines, widest, threads) = if full {
-            (&p.attend_chunks[usize::from(small)], CHUNK_WIDTH, THREADS)
+        if use_codec {
+            self.encode_kv_codec_attend(encoder, session, run, at, cache, part_len, tokens);
         } else {
-            (&p.attend[usize::from(small)], SLIDING_WIDTH, LANES)
-        };
-        for (pipeline, width) in pipelines.iter().zip(WIDTHS) {
-            let groups = (tokens - attend.first as usize) / width;
-            if groups > 0 && width <= widest {
-                dispatch(encoder, pipeline, &attend, (KV_HEADS * splits, groups), threads);
-                attend.first += (groups * width) as u32;
+            let splits = if full { FULL_SPLITS } else { SLIDING_SPLITS };
+            let mut attend = Attend {
+                q: l.q,
+                rel: l.rel,
+                sinks: l.sinks,
+                gate: l.raw[2],
+                profiles: at.profiles,
+                cache,
+                capacity,
+                position,
+                window: if full { i32::MAX as u32 } else { session.window as u32 },
+                splits: splits as u32,
+                scores: l.scores,
+                sums: l.sums,
+                out: l.attended,
+                first: 0,
+                lists: list_len(session.context) as u32,
+            };
+            let (pipelines, widest, threads) = if full {
+                (&p.attend_chunks[usize::from(small)], CHUNK_WIDTH, THREADS)
+            } else {
+                (&p.attend[usize::from(small)], SLIDING_WIDTH, LANES)
+            };
+            for (pipeline, width) in pipelines.iter().zip(WIDTHS) {
+                let groups = (tokens - attend.first as usize) / width;
+                if groups > 0 && width <= widest {
+                    dispatch(encoder, pipeline, &attend, (KV_HEADS * splits, groups), threads);
+                    attend.first += (groups * width) as u32;
+                }
             }
+            barrier(encoder);
+            dispatch(encoder, &p.finish_attend, &attend, (HEADS, tokens), LANES);
+            barrier(encoder);
         }
-        barrier(encoder);
-        dispatch(encoder, &p.finish_attend, &attend, (HEADS, tokens), LANES);
-        barrier(encoder);
 
         let o_low = if let Some(maj) = &self.majorana {
             self.encode_majorana_dense(
@@ -2529,6 +2783,144 @@ impl<'a> GpuModel<'a> {
         // SAFETY: threadgroup memory for one input.
         unsafe { encoder.setThreadgroupMemoryLength_atIndex(HIDDEN * 4, 0) };
         dispatch(encoder, &self.pipelines.mix_input, mix, (tokens, 1), THREADS);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_kv_codec_attend(
+        &self,
+        encoder: &Encoder,
+        session: &GpuSession,
+        run: usize,
+        at: &LayerAt,
+        cache_k: u32,
+        part_len: u32,
+        tokens: usize,
+    ) {
+        let (Some(kc), Some(kcs)) = (&self.kv_codec, &session.kv_codec) else {
+            return;
+        };
+        let fi = crate::kv_codec::full_run_index(run).expect("full run index");
+        let rd = &kc.runs[fi];
+        let l = &self.layout;
+        let p = &self.pipelines;
+        // SAFETY: `kcs.codes` outlives the command buffer wait in `run`.
+        unsafe { encoder.setBuffer_offset_atIndex(Some(&kcs.codes[rd.group]), 0, 18) };
+        let position = session.position as u32;
+        let cache_v = cache_k + part_len;
+        for first_tok in (0..tokens).step_by(KVC_CHUNK) {
+            let chunk = (tokens - first_tok).min(KVC_CHUNK);
+            let max_t = session.position + first_tok + chunk - 1;
+            if max_t >= kc.sinks + kc.recent {
+                let fold = KvCodecFoldQ {
+                    q: l.q,
+                    first_tok: first_tok as u32,
+                    wk_off: rd.wk_off,
+                    mu_k_off: rd.mu_k_off,
+                    rank: rd.rank as u32,
+                    chunk: chunk as u32,
+                    q_tilde: kcs.q_tilde_off,
+                    b_mean: kcs.b_mean_off,
+                };
+                dispatch(
+                    encoder,
+                    &p.kv_codec_fold_q,
+                    &fold,
+                    (KV_HEADS, rd.rank.div_ceil(128)),
+                    128,
+                );
+                barrier(encoder);
+                let total_rows = chunk * HEADS;
+                let attend = KvCodecAttend {
+                    rel: l.rel,
+                    profiles: at.profiles,
+                    first_tok: first_tok as u32,
+                    position,
+                    sinks: kc.sinks as u32,
+                    recent: kc.recent as u32,
+                    rank: rd.rank as u32,
+                    total_rows: total_rows as u32,
+                    q_tilde: kcs.q_tilde_off,
+                    b_mean: kcs.b_mean_off,
+                    scores: kcs.scores_off,
+                    sums: kcs.sums_off,
+                };
+                let warps = rd.rank.div_ceil(128).max(1);
+                let attend_p = if rd.rank <= 2048 {
+                    &p.kv_codec_attend_2k
+                } else {
+                    &p.kv_codec_attend_4k
+                };
+                dispatch(encoder, attend_p, &attend, (KVC_SPLITS, total_rows / 8), warps * 32);
+                barrier(encoder);
+            }
+            let finish = KvCodecFinish {
+                q: l.q,
+                rel: l.rel,
+                sinks_act: l.sinks,
+                gate: l.raw[2],
+                profiles: at.profiles,
+                cache_k,
+                cache_v,
+                wv_off: rd.wv_off,
+                mu_v_off: rd.mu_v_off,
+                first_tok: first_tok as u32,
+                position,
+                sinks: kc.sinks as u32,
+                recent: kc.recent as u32,
+                rank: rd.rank as u32,
+                scores: kcs.scores_off,
+                sums: kcs.sums_off,
+                out: l.attended,
+            };
+            dispatch(encoder, &p.kv_codec_finish, &finish, (KV_HEADS, chunk), HEAD_DIM);
+            barrier(encoder);
+        }
+    }
+
+    fn encode_kv_codec_pack(&self, encoder: &Encoder, session: &GpuSession, tokens: usize) {
+        let (Some(kc), Some(kcs)) = (&self.kv_codec, &session.kv_codec) else {
+            return;
+        };
+        let end_pos = session.position + tokens;
+        if end_pos <= kc.sinks {
+            return;
+        }
+        let start_pos = session.position.max(kc.sinks);
+        let count = end_pos - start_pos;
+        // All hot full-run buffers fit inside bank 0 (~41 MB total with sliding rings).
+        // SAFETY: `session.cache[0]` outlives the command buffer wait in `run`.
+        unsafe { encoder.setBuffer_offset_atIndex(Some(&session.cache[0]), 0, 12) };
+        for (g, gc) in kc.groups.iter().enumerate() {
+            let mut cache_k = [0u32; 3];
+            let mut cache_v = [0u32; 3];
+            for (m, &run) in gc.runs.iter().enumerate() {
+                let (bank, start, cap) = session.cache_at[run];
+                debug_assert_eq!(bank, 0, "KV codec hot buffers must reside in cache bank 0");
+                cache_k[m] = start;
+                cache_v[m] = start + cap * KV_DIM as u32;
+            }
+            // SAFETY: `kcs.codes[g]` outlives the command buffer wait in `run`.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(&kcs.codes[g]), 0, 18) };
+            let params = KvCodecEncode {
+                enc_off: gc.enc_off,
+                bias_off: gc.bias_off,
+                rank: gc.rank as u32,
+                n_runs: gc.runs.len() as u32,
+                cache_k,
+                cache_v,
+                start_pos: start_pos as u32,
+                sinks: kc.sinks as u32,
+                count: count as u32,
+            };
+            dispatch(
+                encoder,
+                &self.pipelines.kv_codec_encode,
+                &params,
+                (gc.rank / 8, count.div_ceil(8)),
+                128,
+            );
+        }
+        barrier(encoder);
     }
 
     #[allow(clippy::too_many_arguments)]

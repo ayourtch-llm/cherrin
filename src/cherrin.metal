@@ -3503,3 +3503,587 @@ kernel void apply_engram(
         h[i] += coeff * v[i];
     }
 }
+
+// ---- Clean-room CHRKVC1 cross-layer int4 KV codec (single-pass folded online softmax) ----
+
+constant uint KVC_SPLITS = 16;
+constant uint KVC_U_TILE = 16;
+constant uint KVC_HOT_RING = 256;
+constant uint REL_DIM = 16;
+
+struct KvCodecEncode {
+    uint enc_off;
+    uint bias_off;
+    uint rank;
+    uint n_runs;
+    uint cache_k[3];
+    uint cache_v[3];
+    uint start_pos;
+    uint sinks;
+    uint count;
+};
+
+/// Pack completed tokens' full-attention [K; V] into symmetric half-integer int4 codes.
+/// Tiles up to 8 tokens per threadgroup so `enc` weights are read once per 8 tokens during prefill.
+/// Grid: (rank / 8, ceil(count / 8)), Threads: 128 (4 SIMD groups; each SIMD group packs 1 byte = 2 rows).
+kernel void kv_codec_encode(
+    device const half *cache [[buffer(12)]],
+    device const half *codec_h [[buffer(16)]],
+    device const float *codec_f [[buffer(17)]],
+    device uchar *codes [[buffer(18)]],
+    constant KvCodecEncode &p [[buffer(15)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint byte_idx = grid.x * 4u + sg;
+    const uint row0 = byte_idx * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tok0 = grid.y * 8u;
+    const uint n_tok = min(8u, p.count - tok0);
+    const uint in_dim = p.n_runs * 2u * KV_DIM;
+    device const half *w0 = codec_h + ulong(p.enc_off) + ulong(row0) * ulong(in_dim);
+    device const half *w1 = codec_h + ulong(p.enc_off) + ulong(row1) * ulong(in_dim);
+
+    uint slots[8];
+    float acc0[8], acc1[8];
+    for (uint k = 0u; k < 8u; k++) {
+        const uint u = p.start_pos + tok0 + (k < n_tok ? k : 0u);
+        slots[k] = p.sinks + (u % KVC_HOT_RING);
+        acc0[k] = 0.0f;
+        acc1[k] = 0.0f;
+    }
+
+    for (uint m = 0u; m < p.n_runs; m++) {
+        const uint base_k = m * 2u * KV_DIM;
+        const uint base_v = base_k + KV_DIM;
+        for (uint i = lane * 4u; i < KV_DIM; i += LANES * 4u) {
+            const float4 wk0 = float4(*(device const half4 *)(w0 + base_k + i));
+            const float4 wk1 = float4(*(device const half4 *)(w1 + base_k + i));
+            const float4 wv0 = float4(*(device const half4 *)(w0 + base_v + i));
+            const float4 wv1 = float4(*(device const half4 *)(w1 + base_v + i));
+            for (uint k = 0u; k < n_tok; k++) {
+                const float4 vk = float4(*(device const half4 *)(cache + ulong(p.cache_k[m]) + ulong(slots[k]) * KV_DIM + i));
+                const float4 vv = float4(*(device const half4 *)(cache + ulong(p.cache_v[m]) + ulong(slots[k]) * KV_DIM + i));
+                acc0[k] += dot(wk0, vk) + dot(wv0, vv);
+                acc1[k] += dot(wk1, vk) + dot(wv1, vv);
+            }
+        }
+    }
+    const float b0 = codec_f[p.bias_off + row0];
+    const float b1 = codec_f[p.bias_off + row1];
+    for (uint k = 0u; k < n_tok; k++) {
+        const float v0 = simd_sum(acc0[k]) + b0;
+        const float v1 = simd_sum(acc1[k]) + b1;
+        if (lane == 0u) {
+            const uint u = p.start_pos + tok0 + k;
+            const uchar q0 = uchar(clamp(floor(v0 + 0.5f), 0.0f, 15.0f));
+            const uchar q1 = uchar(clamp(floor(v1 + 0.5f), 0.0f, 15.0f));
+            codes[ulong(u) * ulong(p.rank >> 1) + byte_idx] = q0 | (q1 << 4);
+        }
+    }
+}
+
+struct KvCodecFoldQ {
+    uint q;
+    uint first_tok;
+    uint wk_off;
+    uint mu_k_off;
+    uint rank;
+    uint chunk;
+    uint q_tilde;
+    uint b_mean;
+};
+
+/// Fold query heads once per KV head across all `chunk * SHARED` (<= 24) query heads so W_K is read once.
+/// Grid: (KV_HEADS, ceil(rank / 128)), Threads: 128.
+kernel void kv_codec_fold_q(
+    device const float *act [[buffer(8)]],
+    device const half *codec_h [[buffer(16)]],
+    device const float *codec_f [[buffer(17)]],
+    device float *scratch [[buffer(19)]],
+    constant KvCodecFoldQ &p [[buffer(15)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float q_sh[24][HEAD_DIM];
+    const uint kv = grid.x;
+    const uint c = grid.y * 128u + tid;
+    const uint n_q = p.chunk * SHARED;
+    const float scale = rsqrt(float(HEAD_DIM));
+
+    for (uint qi = 0u; qi < n_q; qi++) {
+        const uint tok = qi / SHARED;
+        const uint r = qi % SHARED;
+        const uint h = kv * SHARED + r;
+        q_sh[qi][tid] = act[p.q + ((p.first_tok + tok) * HEADS + h) * HEAD_DIM + tid] * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (grid.y == 0u) {
+        device const float *mk = codec_f + p.mu_k_off + kv * HEAD_DIM;
+        for (uint qi = sg; qi < n_q; qi += 4u) {
+            float b = 0.0f;
+            for (uint d = lane * 4u; d < HEAD_DIM; d += LANES * 4u) {
+                b += q_sh[qi][d] * mk[d] + q_sh[qi][d + 1u] * mk[d + 1u] + q_sh[qi][d + 2u] * mk[d + 2u]
+                     + q_sh[qi][d + 3u] * mk[d + 3u];
+            }
+            b = simd_sum(b);
+            if (lane == 0u) {
+                const uint tok = qi / SHARED;
+                const uint r = qi % SHARED;
+                scratch[p.b_mean + tok * HEADS + kv * SHARED + r] = b;
+            }
+        }
+    }
+
+    if (c < p.rank) {
+        float acc[24];
+        for (uint qi = 0u; qi < n_q; qi++) acc[qi] = 0.0f;
+        device const half *wk_base = codec_h + ulong(p.wk_off) + ulong(kv * HEAD_DIM) * ulong(p.rank) + c;
+        for (uint d = 0u; d < HEAD_DIM; d++) {
+            const float w = float(wk_base[ulong(d) * ulong(p.rank)]);
+            for (uint qi = 0u; qi < n_q; qi++) {
+                acc[qi] += q_sh[qi][d] * w;
+            }
+        }
+        for (uint qi = 0u; qi < n_q; qi++) {
+            const uint tok = qi / SHARED;
+            const uint r = qi % SHARED;
+            const uint h = kv * SHARED + r;
+            scratch[ulong(p.q_tilde) + ulong(tok * HEADS + h) * ulong(p.rank) + c] = acc[qi];
+        }
+    }
+}
+
+struct KvCodecAttend {
+    uint rel;
+    uint profiles;
+    uint first_tok;
+    uint position;
+    uint sinks;
+    uint recent;
+    uint rank;
+    uint total_rows;
+    uint q_tilde;
+    uint b_mean;
+    uint scores;
+    uint sums;
+};
+
+/// Warp-sliced tiled online softmax over packed int4 codes [sinks .. t - recent] using simdgroup_matrix.
+/// Each threadgroup handles 8 query rows (exact divisor of HEADS=24 -> zero padding even at batch=1)
+/// and 1 split of 16-key tiles; each SIMD group owns 128 latent dims, loading Q on the fly to keep registers ~48/thr.
+/// Grid: (KVC_SPLITS, (chunk * HEADS) / 8), Threads: max(1, ceil(rank / 128)) * 32.
+template <uint MAX_SG>
+kernel void kv_codec_attend_impl(
+    device const float *act [[buffer(8)]],
+    device const float *f [[buffer(10)]],
+    device const uchar *codes [[buffer(18)]],
+    device float *scratch [[buffer(19)]],
+    constant KvCodecAttend &p [[buffer(15)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg_size [[threads_per_threadgroup]])
+{
+    const uint threads_per_tg = tg_size.x;
+    constexpr uint RED_SLOTS = (MAX_SG <= 16u) ? 16u : 8u;
+    threadgroup half c_unp[MAX_SG][256];
+    threadgroup float s_red[RED_SLOTS][128];
+    threadgroup float s_acc[128];
+    threadgroup half p_smem[8][KVC_U_TILE];
+    threadgroup float keeps[64];
+    threadgroup float betas[64];
+    threadgroup float b_sh[8];
+    threadgroup float rel_sh[8][REL_DIM];
+    threadgroup uint t_sh[8];
+    threadgroup uint comp_end_sh[8];
+    threadgroup float m_sh[8];
+    threadgroup float z_sh[8];
+
+    const uint split = grid.x;
+    const uint row_base = grid.y * 8u;
+    const uint warps = threads_per_tg >> 5;
+    const uint half_rank = p.rank >> 1;
+    const uint sg_dim = sg * 128u;
+    const uint sg_byte = sg * 64u;
+
+    for (uint i = tid; i < 64u; i += threads_per_tg) {
+        keeps[i] = 0.0f;
+        betas[i] = 0.0f;
+    }
+    if (tid < 8u) {
+        const uint row = row_base + tid;
+        const uint tok = row / HEADS;
+        const uint t = p.position + p.first_tok + tok;
+        t_sh[tid] = t;
+        comp_end_sh[tid] = (t >= p.sinks + p.recent) ? (t - p.recent + 1u) : p.sinks;
+        b_sh[tid] = scratch[p.b_mean + row];
+        m_sh[tid] = -1e30f;
+        z_sh[tid] = 0.0f;
+    }
+    for (uint idx = tid; idx < 8u * REL_DIM; idx += threads_per_tg) {
+        const uint r = idx / REL_DIM;
+        const uint d = idx % REL_DIM;
+        const uint row = row_base + r;
+        const uint tok = row / HEADS;
+        const uint h = row % HEADS;
+        rel_sh[r][d] = act[p.rel + ((p.first_tok + tok) * HEADS + h) * REL_DIM + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint max_comp_end = comp_end_sh[7];
+    device const float *q_base = scratch + ulong(p.q_tilde) + ulong(row_base) * ulong(p.rank);
+
+    simdgroup_float8x8 o_mat[16];
+    for (uint col = 0u; col < 16u; col++) {
+        o_mat[col] = simdgroup_float8x8(0);
+    }
+
+    for (uint base = p.sinks + split * KVC_U_TILE; base < max_comp_end; base += KVC_SPLITS * KVC_U_TILE) {
+        const uint u_count = min(KVC_U_TILE, max_comp_end - base);
+
+        // 1. S_partial[8, 16] = Q[8, 128] @ C[16, 128]^T (Q loaded directly from SLC/L2 via simdgroup_load)
+        simdgroup_float8x8 s_mat[2];
+        s_mat[0] = simdgroup_float8x8(0);
+        s_mat[1] = simdgroup_float8x8(0);
+
+        for (uint kt = 0u; kt < 8u; kt++) {
+            const uint k_byte = sg_byte + kt * 8u;
+            if (k_byte < half_rank) {
+                const uint key = lane >> 1;
+                const uint half_chunk = lane & 1u;
+                const uint dst_off = key * 16u + half_chunk * 8u;
+                if (key < u_count) {
+                    device const uchar *src = codes + ulong(base + key) * ulong(half_rank) + k_byte + half_chunk * 4u;
+                    for (uint b = 0u; b < 4u; b++) {
+                        const uchar byte = src[b];
+                        c_unp[sg][dst_off + b * 2u] = half(float(byte & 0xFu) - 7.5f);
+                        c_unp[sg][dst_off + b * 2u + 1u] = half(float(byte >> 4) - 7.5f);
+                    }
+                } else {
+                    for (uint d = 0u; d < 8u; d++) c_unp[sg][dst_off + d] = half(0.0f);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    const uint dim_off = sg_dim + kt * 16u + sub * 8u;
+                    simdgroup_float8x8 q_tile;
+                    simdgroup_load(q_tile, q_base + dim_off, p.rank);
+                    for (uint kb = 0u; kb < 2u; kb++) {
+                        simdgroup_half8x8 c_t;
+                        simdgroup_load(c_t, c_unp[sg] + kb * 8u * 16u + sub * 8u, 16, ulong2(0), true);
+                        simdgroup_multiply_accumulate(s_mat[kb], q_tile, c_t, s_mat[kb]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // 2. Deterministic cross-SIMD-group reduction of S_partial[8, 16] + bias + rel + mask.
+        for (uint w0 = 0u; w0 < warps; w0 += RED_SLOTS) {
+            if (sg >= w0 && sg < w0 + RED_SLOTS) {
+                const uint slot = sg - w0;
+                simdgroup_store(s_mat[0], s_red[slot], 16);
+                simdgroup_store(s_mat[1], s_red[slot] + 8, 16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint w_cnt = min(RED_SLOTS, warps - w0);
+            const bool last_wave = (w0 + RED_SLOTS >= warps);
+            for (uint idx = tid; idx < 128u; idx += threads_per_tg) {
+                float acc = (w0 == 0u) ? 0.0f : s_acc[idx];
+                for (uint w = 0u; w < w_cnt; w++) {
+                    acc += s_red[w][idx];
+                }
+                if (last_wave) {
+                    const uint r = idx >> 4;
+                    const uint k = idx & 15u;
+                    const uint u = base + k;
+                    if (u < comp_end_sh[r]) {
+                        acc += b_sh[r];
+                        const uint dist = t_sh[r] - u;
+                        if (dist < EXTENT) {
+                            device const float *prof = f + p.profiles + dist * REL_DIM;
+                            float rb = 0.0f;
+                            for (uint d = 0u; d < REL_DIM; d++) {
+                                rb += rel_sh[r][d] * prof[d];
+                            }
+                            acc += rb;
+                        }
+                    } else {
+                        acc = -1e30f;
+                    }
+                }
+                s_acc[idx] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 3. Block-wise online softmax over 8 rows x 16 keys.
+        if (tid < 8u) {
+            const uint r = tid;
+            if (base < comp_end_sh[r]) {
+                float mt = -1e30f;
+                for (uint k = 0u; k < 16u; k++) mt = max(mt, s_acc[r * 16u + k]);
+                float zt = 0.0f;
+                for (uint k = 0u; k < 16u; k++) {
+                    const half h_e = (base + k < comp_end_sh[r]) ? half(exp(s_acc[r * 16u + k] - mt)) : half(0.0f);
+                    p_smem[r][k] = h_e;
+                    zt += float(h_e);
+                }
+                const float m_old = m_sh[r];
+                const float m_new = max(m_old, mt);
+                const float a = (z_sh[r] > 0.0f) ? exp(m_old - m_new) : 0.0f;
+                const float b = exp(mt - m_new);
+                m_sh[r] = m_new;
+                z_sh[r] = a * z_sh[r] + b * zt;
+                keeps[r * 8u + r] = a;
+                betas[r * 8u + r] = b;
+            } else {
+                for (uint k = 0u; k < 16u; k++) p_smem[r][k] = half(0.0f);
+                keeps[r * 8u + r] = 1.0f;
+                betas[r * 8u + r] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. O_mat[16] = keep * O_mat[16] + beta * (P_mat @ C)
+        simdgroup_half8x8 p_mat0, p_mat1;
+        simdgroup_load(p_mat0, &p_smem[0][0], 16);
+        simdgroup_load(p_mat1, &p_smem[0][8], 16);
+        simdgroup_float8x8 keep_m, beta_m;
+        simdgroup_load(keep_m, keeps, 8);
+        simdgroup_load(beta_m, betas, 8);
+
+        for (uint kt = 0u; kt < 8u; kt++) {
+            const uint k_byte = sg_byte + kt * 8u;
+            if (k_byte < half_rank) {
+                const uint key = lane >> 1;
+                const uint half_chunk = lane & 1u;
+                const uint dst_off = key * 16u + half_chunk * 8u;
+                if (key < u_count) {
+                    device const uchar *src = codes + ulong(base + key) * ulong(half_rank) + k_byte + half_chunk * 4u;
+                    for (uint b = 0u; b < 4u; b++) {
+                        const uchar byte = src[b];
+                        c_unp[sg][dst_off + b * 2u] = half(float(byte & 0xFu) - 7.5f);
+                        c_unp[sg][dst_off + b * 2u + 1u] = half(float(byte >> 4) - 7.5f);
+                    }
+                } else {
+                    for (uint d = 0u; d < 8u; d++) c_unp[sg][dst_off + d] = half(0.0f);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    const uint col = kt * 2u + sub;
+                    simdgroup_half8x8 c0, c1;
+                    simdgroup_load(c0, c_unp[sg] + sub * 8u, 16);
+                    simdgroup_load(c1, c_unp[sg] + 8u * 16u + sub * 8u, 16);
+                    simdgroup_float8x8 delta(0);
+                    simdgroup_multiply_accumulate(delta, p_mat0, c0, delta);
+                    simdgroup_multiply_accumulate(delta, p_mat1, c1, delta);
+                    simdgroup_multiply(o_mat[col], keep_m, o_mat[col]);
+                    simdgroup_multiply_accumulate(o_mat[col], beta_m, delta, o_mat[col]);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < 8u) {
+        const uint row = row_base + tid;
+        const ulong sc_base = ulong(p.scores) + ulong(row * KVC_SPLITS + split) * 2ul;
+        scratch[sc_base] = m_sh[tid];
+        scratch[sc_base + 1ul] = z_sh[tid];
+    }
+
+    // Store O_mat[16] to scratch via per-SIMD-group 64-float staging (reusing c_unp[sg]).
+    threadgroup float *o_tmp = (threadgroup float *)c_unp[sg];
+    for (uint col = 0u; col < 16u; col++) {
+        const uint dim_base = sg_dim + col * 8u;
+        if (dim_base >= p.rank) break;
+        simdgroup_store(o_mat[col], o_tmp, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = lane; idx < 64u; idx += 32u) {
+            const uint r = idx >> 3;
+            const uint c = idx & 7u;
+            const uint row = row_base + r;
+            const uint dim = dim_base + c;
+            if (dim < p.rank) {
+                scratch[ulong(p.sums) + ulong(row * KVC_SPLITS + split) * ulong(p.rank) + dim] = o_tmp[idx];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template [[host_name("kv_codec_attend_2k")]] kernel void kv_codec_attend_impl<16u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodecAttend &, uint2, uint, uint, uint, uint2);
+template [[host_name("kv_codec_attend_4k")]] kernel void kv_codec_attend_impl<32u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodecAttend &, uint2, uint, uint, uint, uint2);
+
+struct KvCodecFinish {
+    uint q;
+    uint rel;
+    uint sinks_act;
+    uint gate;
+    uint profiles;
+    uint cache_k;
+    uint cache_v;
+    uint wv_off;
+    uint mu_v_off;
+    uint first_tok;
+    uint position;
+    uint sinks;
+    uint recent;
+    uint rank;
+    uint scores;
+    uint sums;
+    uint out;
+};
+
+/// Merge KVC_SPLITS compressed splits and unfold W_V once across all 3 GQA heads of a KV head,
+/// then run zero-barrier SIMD-group-per-head exact attention over sinks + recent ring and apply gate.
+/// Grid: (KV_HEADS, chunk_tokens), Threads: 128.
+kernel void kv_codec_finish(
+    device float *act [[buffer(8)]],
+    device const float *f [[buffer(10)]],
+    device const half *cache [[buffer(12)]],
+    device const half *codec_h [[buffer(16)]],
+    device const float *codec_f [[buffer(17)]],
+    device const float *scratch [[buffer(19)]],
+    constant KvCodecFinish &p [[buffer(15)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float lat[SHARED][HEAD_DIM];
+    threadgroup float sw[SHARED][KVC_SPLITS];
+    threadgroup float m_comp_sh[SHARED];
+    threadgroup float z_comp_sh[SHARED];
+    threadgroup float o_comp_sh[SHARED][HEAD_DIM];
+    const uint kv = grid.x;
+    const uint tok = grid.y;
+    const uint abs_tok = p.first_tok + tok;
+    const uint t = p.position + abs_tok;
+    const uint comp_end = (t >= p.sinks + p.recent) ? (t - p.recent + 1u) : p.sinks;
+
+    float o_comp[SHARED] = {0.0f, 0.0f, 0.0f};
+    if (tid < SHARED) {
+        const uint h = kv * SHARED + tid;
+        float mc = -1e30f;
+        float zc = 0.0f;
+        if (comp_end > p.sinks) {
+            const ulong sc_base = ulong(p.scores) + ulong((tok * HEADS + h) * KVC_SPLITS) * 2ul;
+            for (uint s = 0u; s < KVC_SPLITS; s++) {
+                const float zs = scratch[sc_base + s * 2u + 1u];
+                if (zs > 0.0f) mc = max(mc, scratch[sc_base + s * 2u]);
+            }
+            for (uint s = 0u; s < KVC_SPLITS; s++) {
+                const float zs = scratch[sc_base + s * 2u + 1u];
+                const float ws = zs > 0.0f ? exp(scratch[sc_base + s * 2u] - mc) : 0.0f;
+                sw[tid][s] = ws;
+                zc += ws * zs;
+            }
+        }
+        m_comp_sh[tid] = mc;
+        z_comp_sh[tid] = zc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (comp_end > p.sinks && (z_comp_sh[0] > 0.0f || z_comp_sh[1] > 0.0f || z_comp_sh[2] > 0.0f)) {
+        device const half *wv_row = codec_h + ulong(p.wv_off) + ulong(kv * HEAD_DIM + tid) * ulong(p.rank);
+        for (uint c0 = 0u; c0 < p.rank; c0 += HEAD_DIM) {
+            for (uint r = 0u; r < SHARED; r++) {
+                float merged = 0.0f;
+                if (z_comp_sh[r] > 0.0f && c0 + tid < p.rank) {
+                    const ulong sum_base = ulong(p.sums) + ulong((tok * HEADS + kv * SHARED + r) * KVC_SPLITS) * ulong(p.rank);
+                    for (uint s = 0u; s < KVC_SPLITS; s++) {
+                        if (sw[r][s] != 0.0f) {
+                            merged += sw[r][s] * scratch[sum_base + ulong(s) * ulong(p.rank) + c0 + tid];
+                        }
+                    }
+                }
+                lat[r][tid] = merged;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint lim = min(HEAD_DIM, p.rank - c0);
+            for (uint j = 0u; j < lim; j++) {
+                const float w = float(wv_row[c0 + j]);
+                o_comp[0] += w * lat[0][j];
+                o_comp[1] += w * lat[1][j];
+                o_comp[2] += w * lat[2][j];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float mv = codec_f[p.mu_v_off + kv * HEAD_DIM + tid];
+        for (uint r = 0u; r < SHARED; r++) {
+            if (z_comp_sh[r] > 0.0f) o_comp[r] += z_comp_sh[r] * mv;
+        }
+    }
+    for (uint r = 0u; r < SHARED; r++) {
+        o_comp_sh[r][tid] = o_comp[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Exact FP16 sinks + recent attention: 1 SIMD group per GQA head (sg 0, 1, 2), ZERO threadgroup barriers!
+    if (sg < SHARED) {
+        const uint r = sg;
+        const uint h = kv * SHARED + r;
+        const float q_scale = rsqrt(float(HEAD_DIM));
+        const float4 qv = (*(device const float4 *)(act + p.q + (abs_tok * HEADS + h) * HEAD_DIM + lane * 4u)) * q_scale;
+        const float rel_v = (lane < REL_DIM) ? act[p.rel + (abs_tok * HEADS + h) * REL_DIM + lane] : 0.0f;
+
+        float m_ex = -1e30f;
+        float z_ex = 0.0f;
+        float4 o_ex = float4(0.0f);
+
+        const uint sink_end = min(p.sinks, t + 1u);
+        const uint recent_start = max(sink_end, comp_end);
+        for (uint pass = 0u; pass < 2u; pass++) {
+            const uint u0 = pass == 0u ? 0u : recent_start;
+            const uint u1 = pass == 0u ? sink_end : (t + 1u);
+            for (uint u = u0; u < u1; u++) {
+                const uint slot = (u < p.sinks) ? u : (p.sinks + (u % KVC_HOT_RING));
+                const ulong kv_off = ulong(slot) * KV_DIM + kv * HEAD_DIM + lane * 4u;
+                const float4 kv_v = float4(*(device const half4 *)(cache + ulong(p.cache_k) + kv_off));
+                const float4 vv = float4(*(device const half4 *)(cache + ulong(p.cache_v) + kv_off));
+                float dot_p = dot(qv, kv_v);
+                const uint dist = t - u;
+                if (dist < EXTENT && lane < REL_DIM) {
+                    dot_p += rel_v * f[p.profiles + dist * REL_DIM + lane];
+                }
+                const float score = simd_sum(dot_p);
+                const float nm = max(m_ex, score);
+                const float a = exp(m_ex - nm);
+                const float e = exp(score - nm);
+                z_ex = a * z_ex + e;
+                o_ex = a * o_ex + e * vv;
+                m_ex = nm;
+            }
+        }
+
+        const float m_comp = m_comp_sh[r];
+        const float z_comp = z_comp_sh[r];
+        const float sink_s = act[p.sinks_act + abs_tok * HEADS + h];
+        const float m_all = max(max(m_comp, m_ex), sink_s);
+        const float wc = z_comp > 0.0f ? exp(m_comp - m_all) : 0.0f;
+        const float we = z_ex > 0.0f ? exp(m_ex - m_all) : 0.0f;
+        const float ws = exp(sink_s - m_all);
+        const float z_all = wc * z_comp + we * z_ex + ws;
+        const uint out_base = (abs_tok * HEADS + h) * HEAD_DIM + lane * 4u;
+        const float4 gate_in = *(device const float4 *)(act + p.gate + out_base);
+        const float4 gate = 1.0f / (1.0f + exp(-gate_in));
+        const float4 oc = float4(
+            o_comp_sh[r][lane * 4u],
+            o_comp_sh[r][lane * 4u + 1u],
+            o_comp_sh[r][lane * 4u + 2u],
+            o_comp_sh[r][lane * 4u + 3u]);
+        *(device float4 *)(act + p.out + out_base) = ((wc * oc + we * o_ex) / z_all) * gate;
+    }
+}

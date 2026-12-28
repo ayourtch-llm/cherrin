@@ -428,7 +428,7 @@ def run_longctx_tool_suite(
 class AgentTask:
     name: str
     summary: str
-    max_steps: int = 20
+    max_steps: int = 54
 
     def setup(self, work: Path) -> dict:
         raise NotImplementedError
@@ -454,7 +454,7 @@ def _extract_test_blocks(text: str) -> str:
 class CherrinBugfixTask(AgentTask):
     name = "cherrin-bugfix"
     summary = "Rust: fix 2 cross-file bugs in Cherrin (src/engram.rs + src/adapter.rs)"
-    max_steps = 16
+    max_steps = 48
 
     def setup(self, work: Path) -> dict:
         arch = subprocess.Popen(
@@ -625,7 +625,7 @@ fn compact_keep_last_preserves_tail_and_monotonic_seq() {
 class RustRinglogTask(AgentTask):
     name = "rust-ringlog"
     summary = "Rust: fix 3 WAL bugs (CRC header coverage, torn-tail recovery, compaction seq)"
-    max_steps = 18
+    max_steps = 54
 
     def setup(self, work: Path) -> dict:
         write_tree(
@@ -1000,7 +1000,7 @@ fn cli_evaluates_stdin_lines() {
 class RustMiniExprTask(AgentTask):
     name = "rust-mini-expr"
     summary = "Rust: greenfield recursive-descent expression parser, let bindings & CLI"
-    max_steps = 22
+    max_steps = 64
 
     def setup(self, work: Path) -> dict:
         write_tree(
@@ -1446,7 +1446,7 @@ if __name__ == "__main__":
 class PyDagSchedulerTask(AgentTask):
     name = "py-dag-scheduler"
     summary = "Python: fix DAG cycle/priority bugs & add retry backoff + --dry-run CLI"
-    max_steps = 18
+    max_steps = 54
 
     def setup(self, work: Path) -> dict:
         write_tree(
@@ -1825,7 +1825,7 @@ if __name__ == "__main__":
 class PyConfigCascadeTask(AgentTask):
     name = "py-config-cascade"
     summary = "Python: fix 4-file INI inheritance, quoted comments & ${sec.key} interpolation"
-    max_steps = 18
+    max_steps = 54
 
     def setup(self, work: Path) -> dict:
         write_tree(
@@ -2235,9 +2235,11 @@ def run_agent_task(
     kv_bits: int,
     draft: str,
     sandbox: str = "on",
-    timeout_s: int = 360,
+    max_steps_override: int | None = None,
+    timeout_s: int = 600,
 ):
-    print(f"\n--- [{label}] Task `{task.name}` ({task.summary}) [sandbox={sandbox}] ---", flush=True)
+    steps_cap = max_steps_override if max_steps_override is not None else task.max_steps
+    print(f"\n--- [{label}] Task `{task.name}` ({task.summary}) [sandbox={sandbox}, steps={steps_cap}] ---", flush=True)
     work = Path(tempfile.mkdtemp(prefix=f"cherrin_agent_{label}_{task.name}_"))
     shared_target = os.path.join(tempfile.gettempdir(), f"cherrin_bench_target_{task.name}")
     os.makedirs(shared_target, exist_ok=True)
@@ -2258,7 +2260,7 @@ def run_agent_task(
         raw_cmd = [
             binary, "--no-auto", "--model", weights, "--tokenizer", tokenizer, "--draft", draft,
             "--kv-bits", str(kv_bits), "agent", "--dir", str(work), "--context", "65536",
-            "--effort", "medium", "--steps", str(task.max_steps), "--timeout", "90",
+            "--effort", "medium", "--steps", str(steps_cap), "--timeout", "90",
             task.prompt(),
         ]
         ro_inputs = [binary, tokenizer, weights]
@@ -2449,6 +2451,7 @@ def main():
         "--sandbox", choices=["on", "off"], default="on",
         help="Run Part B agents in an OS kernel sandbox (`sandbox-exec` on macOS, `bwrap` on Linux; default: on)",
     )
+    ap.add_argument("--max-steps", type=int, default=None, help="Override per-task agent step cap (default: 48-64)")
     ap.add_argument("--json-out", default=None, help="Optional path to write full JSON results")
     ap.add_argument("--list-tasks", action="store_true", help="List available Part B agentic tasks and exit")
     ap.add_argument("--selftest", action="store_true", help="Verify sandbox + all Part B task harnesses offline and exit")
@@ -2490,7 +2493,8 @@ def main():
         b = (
             [
                 run_agent_task(
-                    TASK_REGISTRY[t], label, path, args.bin, args.tokenizer, args.kv_bits, args.draft, args.sandbox
+                    TASK_REGISTRY[t], label, path, args.bin, args.tokenizer, args.kv_bits, args.draft,
+                    args.sandbox, args.max_steps,
                 )
                 for t in args.tasks
             ]

@@ -12,6 +12,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod grouped;
 pub mod guess;
+pub mod kv_codec;
 pub mod lua_vm;
 pub mod majorana;
 pub mod matrix;
@@ -27,6 +28,7 @@ mod simd;
 #[cfg(target_arch = "x86_64")]
 #[path = "simd_x86.rs"]
 mod simd;
+pub mod suffix_mem;
 pub mod trellis;
 pub mod vision;
 pub mod vocab;

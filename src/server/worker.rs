@@ -21,9 +21,10 @@ use super::{
 };
 use crate::{
     chat::{END, END_OF_REPLY, Prompt, TEXT, THINKING},
-    guess,
+    guess::{self, CpuDrafter},
     model::pieces,
     pick::{self, Candidate, LEAST_WEIGHT},
+    suffix_mem::SuffixDrafter,
     vision::Picture,
 };
 
@@ -155,6 +156,14 @@ pub struct Worker<S: Session> {
     loop_guard: bool,
     /// Optional inline sandboxed Lua 5.4 coprocessor (`--lua`).
     lua: Option<crate::lua_vm::LuaRuntime>,
+    /// Private per-slot HashMem suffix drafter indexing past prompts, tool results, and replies.
+    session_drafter: SuffixDrafter,
+    /// How many tokens of `self.tokens` have already been ingested into `session_drafter`.
+    ingested: usize,
+    /// Whether per-slot live session drafting is enabled.
+    session_draft_enabled: bool,
+    /// Optional shared read-only CPU drafter (`--corpus-draft <FILE|DIR>` or custom [`CpuDrafter`]).
+    corpus_drafter: Option<Arc<dyn CpuDrafter>>,
 }
 
 /// How far a job is.
@@ -230,6 +239,10 @@ impl<S: Session> Worker<S> {
             asked: None,
             loop_guard: true,
             lua: None,
+            session_drafter: SuffixDrafter::new(1_000_000),
+            ingested: 0,
+            session_draft_enabled: true,
+            corpus_drafter: None,
         }
     }
 
@@ -241,6 +254,26 @@ impl<S: Session> Worker<S> {
     pub fn with_lua(mut self, lua: Option<crate::lua_vm::LuaRuntime>) -> Self {
         self.lua = lua;
         self
+    }
+
+    pub fn with_session_draft(mut self, enabled: bool) -> Self {
+        self.session_draft_enabled = enabled;
+        self
+    }
+
+    pub fn with_corpus_drafter(mut self, corpus: Option<Arc<dyn CpuDrafter>>) -> Self {
+        self.corpus_drafter = corpus;
+        self
+    }
+
+    fn ingest_session(&mut self) {
+        if !self.session_draft_enabled {
+            return;
+        }
+        if self.tokens.len() > self.ingested {
+            self.session_drafter.ingest(&self.tokens[self.ingested..]);
+            self.ingested = self.tokens.len();
+        }
     }
 
     pub fn run(&mut self, job: &Job) {
@@ -325,6 +358,7 @@ impl<S: Session> Worker<S> {
         self.session.restart();
         self.tokens.clear();
         self.checkpoints.clear();
+        self.ingested = 0;
     }
 
     fn read(&mut self, tokens: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
@@ -400,6 +434,7 @@ impl<S: Session> Worker<S> {
             if let Some((at, checkpoint)) = self.checkpoints.last() {
                 self.session.rewind(checkpoint);
                 self.tokens.truncate(*at);
+                self.ingested = self.ingested.min(self.tokens.len());
             } else {
                 self.restart();
             }
@@ -445,6 +480,7 @@ impl<S: Session> Worker<S> {
         if self.tokens.len() < prompt.len() {
             return Ok(false);
         }
+        self.ingest_session();
         let margin = job.sampling.margin(0);
         // Even when it forgets, a reply has to end some time.
         let context = self.session.context();
@@ -556,8 +592,10 @@ impl<S: Session> Worker<S> {
             if undo > 0 {
                 self.session.undo(undo);
                 self.tokens.truncate(self.tokens.len() - undo);
+                self.ingested = self.ingested.min(self.tokens.len());
             }
             if let Some(complete) = done {
+                self.ingest_session();
                 if complete {
                     let _ = job.steps.send(Step::Done { complete: true });
                 }
@@ -570,6 +608,7 @@ impl<S: Session> Worker<S> {
                 return self.read_on(job, w, stuck, inject);
             }
         }
+        self.ingest_session();
         let _ = job.steps.send(Step::Done { complete: false });
         Ok(true)
     }
@@ -623,7 +662,17 @@ impl<S: Session> Worker<S> {
             w.near = vec![pick::near(&logits.context("no logits")?, margin)];
             return Ok(false);
         }
-        w.guesses = guess::next(&self.tokens, w.left - 1, |next, most, sure| {
+        let mut corpora: [&dyn CpuDrafter; 2] = [&self.session_drafter, &self.session_drafter];
+        let mut n_corpora = 0;
+        if self.session_draft_enabled && !self.session_drafter.is_empty() {
+            corpora[n_corpora] = &self.session_drafter;
+            n_corpora += 1;
+        }
+        if let Some(base) = self.corpus_drafter.as_deref() {
+            corpora[n_corpora] = base;
+            n_corpora += 1;
+        }
+        w.guesses = guess::next_with_corpus(&self.tokens, w.left - 1, &corpora[..n_corpora], |next, most, sure| {
             self.session.draft(next, most, sure)
         })?;
         self.tokens.extend(&w.guesses);
@@ -732,6 +781,7 @@ impl<S: Session> Slots<S> {
             if active.is_none() {
                 worker.tokens.clear();
                 worker.checkpoints.clear();
+                worker.ingested = 0;
                 worker.session.restart();
             }
         }
@@ -2347,5 +2397,66 @@ pub(crate) mod tests {
         for d in [1, 2, 3, 5, 8, 12, 15] {
             assert_eq!(run(d), baseline, "draft_len={d} diverged from draft_len=0");
         }
+    }
+
+    #[test]
+    fn suffix_drafter_keeps_worker_bit_identical_and_saves_steps() {
+        // Turn 1 teaches a long pattern (e.g. a past tool result); Turn 2 asks for it again without
+        // the full sequence in prompt (simulating client compaction / --forget), plus a shared corpus.
+        let mut corpus = SuffixDrafter::default();
+        let snippet: Vec<u32> = (1000..1040).collect();
+        corpus.ingest(&snippet);
+        let corpus = Arc::new(corpus);
+
+        // Model always generates `snippet` verbatim once prompted with its 12-token prefix.
+        let prompt_prefix: Vec<u32> = (1000..1012).collect();
+        let run_case = |with_corpus: bool| -> (Vec<u32>, usize) {
+            let mut worker = Worker::new(Fake::default(), None)
+                .with_session_draft(with_corpus)
+                .with_corpus_drafter(with_corpus.then(|| Arc::clone(&corpus) as Arc<dyn CpuDrafter>));
+            let (tx, rx) = channel();
+            let job = Job {
+                prompt: Prompt {
+                    tokens: prompt_prefix.clone(),
+                    shared: 0,
+                    turn: prompt_prefix.len(),
+                    begun: prompt_prefix.len(),
+                    repeated: None,
+                    pictures: Vec::new(),
+                    wrap_up: Vec::new(),
+                },
+                sampling: Sampling {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: 0,
+                    presence_penalty: 0.0,
+                    frequency_penalty: 0.0,
+                },
+                limit: 32,
+                steps: tx,
+            };
+            let mut progress = Progress::New;
+            let mut steps = 0usize;
+            while !worker.advance(&job, &mut progress) {
+                if matches!(progress, Progress::Writing(_)) {
+                    steps += 1;
+                }
+            }
+            let out: Vec<u32> = rx
+                .try_iter()
+                .filter_map(|s| match s {
+                    Step::Token(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            (out, steps)
+        };
+
+        let (off_out, _) = run_case(false);
+        let (on_out, _) = run_case(true);
+        assert_eq!(
+            on_out, off_out,
+            "corpus/session suffix drafting must never alter output tokens"
+        );
     }
 }

@@ -97,6 +97,8 @@ pub(crate) const LOG_SCALE_ALPHA: f32 = 0.1;
 const EPS: f32 = 1e-6;
 /// Tokens of the latest batch that can be undone: as many as are guessed at once.
 pub(crate) const MOST_UNDONE: usize = crate::guess::MOST;
+/// Maximum batch width for GPU/codec compatibility checks.
+pub(crate) const MAX_BATCH_COMPAT: usize = 128;
 
 pub(crate) fn is_full(layer: usize) -> bool {
     layer % BLOCK == BLOCK - 1
