@@ -3520,3 +3520,566 @@ KERNEL kv_codec_finish(KvCodecFinish p) {
         }
     }
 }
+
+// ---- Clean-room CHRKVC1 v2: Per-KV-head separate K/V dynamic-int4 (11x fewer FLOPs, K8/V8-class speed) ----
+
+static constexpr u32 KVC2_KEYS = 32;
+
+struct KvCodec2Encode {
+    const u16 *enc_k;
+    const float *bias_k;
+    const u16 *enc_v;
+    const float *bias_v;
+    const u16 *cache_k[3];
+    const u16 *cache_v[3];
+    unsigned char *code_k;
+    unsigned char *code_v;
+    u16 *scale_k;
+    u16 *scale_v;
+    u32 rank_k;
+    u32 rank_v;
+    u32 n_runs;
+    u32 start_pos;
+    u32 sinks;
+    u32 _pad;
+};
+
+/// Encode one (kv_head, token) of a v2 group into separate dynamic-FP16-scaled int4 code_k and code_v.
+/// Grid: (KV_HEADS, count, 1), Threads: 256.
+KERNEL kv_codec2_encode(KvCodec2Encode p) {
+    __shared__ float xk_sh[3 * HEAD_DIM];
+    __shared__ float xv_sh[3 * HEAD_DIM];
+    __shared__ float red[WARPS];
+    __shared__ unsigned char q_sh[256];
+
+    const u32 kv = blockIdx.x;
+    const u32 u = p.start_pos + blockIdx.y;
+    const u32 tid = threadIdx.x;
+    const u32 warp = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 slot = p.sinks + (u % KVC_HOT_RING);
+    const u32 head_in = p.n_runs * HEAD_DIM;
+
+    for (u32 i = tid; i < head_in; i += THREADS) {
+        const u32 m = i / HEAD_DIM;
+        const u32 d = i % HEAD_DIM;
+        const size_t off = size_t(slot) * KV_DIM + kv * HEAD_DIM + d;
+        xk_sh[i] = from_half(p.cache_k[m][off]);
+        xv_sh[i] = from_half(p.cache_v[m][off]);
+    }
+    __syncthreads();
+
+    // 1. Encode K with dynamic per-(token, kv_head) FP16 scale.
+    float zk = 0.0f;
+    if (tid < p.rank_k) {
+        const u16 *ek = p.enc_k + size_t(kv * p.rank_k + tid) * size_t(head_in);
+        zk = p.bias_k[kv * p.rank_k + tid];
+        for (u32 i = 0u; i < head_in; i++) {
+            zk += from_half(ek[i]) * xk_sh[i];
+        }
+    }
+    float w_max = warp_max(tid < p.rank_k ? fabsf(zk) : 0.0f);
+    if (lane == 0u) red[warp] = w_max;
+    __syncthreads();
+    float max_k = red[0];
+    UNROLL for (u32 g = 1u; g < WARPS; g++) max_k = fmaxf(max_k, red[g]);
+    const u16 sk_h = to_half(fmaxf(max_k / 7.5f, 1e-8f));
+    const float sk = from_half(sk_h);
+    if (tid < p.rank_k) {
+        q_sh[tid] = (unsigned char)fminf(fmaxf(floorf(zk / sk + 7.5f + 0.5f), 0.0f), 15.0f);
+    }
+    __syncthreads();
+    const u32 half_rk = p.rank_k >> 1;
+    if (tid < half_rk) {
+        p.code_k[(size_t(u) * KV_HEADS + kv) * size_t(half_rk) + tid] =
+            (unsigned char)(q_sh[tid * 2u] | (q_sh[tid * 2u + 1u] << 4));
+    }
+    if (tid == 0u) {
+        p.scale_k[size_t(u) * KV_HEADS + kv] = sk_h;
+    }
+    __syncthreads();
+
+    // 2. Encode V with dynamic per-(token, kv_head) FP16 scale.
+    float zv = 0.0f;
+    if (tid < p.rank_v) {
+        const u16 *ev = p.enc_v + size_t(kv * p.rank_v + tid) * size_t(head_in);
+        zv = p.bias_v[kv * p.rank_v + tid];
+        for (u32 i = 0u; i < head_in; i++) {
+            zv += from_half(ev[i]) * xv_sh[i];
+        }
+    }
+    w_max = warp_max(tid < p.rank_v ? fabsf(zv) : 0.0f);
+    if (lane == 0u) red[warp] = w_max;
+    __syncthreads();
+    float max_v = red[0];
+    UNROLL for (u32 g = 1u; g < WARPS; g++) max_v = fmaxf(max_v, red[g]);
+    const u16 sv_h = to_half(fmaxf(max_v / 7.5f, 1e-8f));
+    const float sv = from_half(sv_h);
+    if (tid < p.rank_v) {
+        q_sh[tid] = (unsigned char)fminf(fmaxf(floorf(zv / sv + 7.5f + 0.5f), 0.0f), 15.0f);
+    }
+    __syncthreads();
+    const u32 half_rv = p.rank_v >> 1;
+    if (tid < half_rv) {
+        p.code_v[(size_t(u) * KV_HEADS + kv) * size_t(half_rv) + tid] =
+            (unsigned char)(q_sh[tid * 2u] | (q_sh[tid * 2u + 1u] << 4));
+    }
+    if (tid == 0u) {
+        p.scale_v[size_t(u) * KV_HEADS + kv] = sv_h;
+    }
+}
+
+struct KvCodec2FoldQ {
+    const float *q;
+    const u16 *wk;
+    const float *mu_k;
+    float *q_tilde;
+    float *b_mean;
+    u32 first_tok;
+    u32 rank_k;
+};
+
+/// Fold all 3 GQA query heads of (kv_head, tok) into per-head key latent space (rank_k <= 256).
+/// Grid: (KV_HEADS, chunk, 1), Threads: 256.
+KERNEL kv_codec2_fold_q(KvCodec2FoldQ p) {
+    __shared__ float q_sh[SHARED][HEAD_DIM];
+    const u32 kv = blockIdx.x;
+    const u32 tok = blockIdx.y;
+    const u32 tid = threadIdx.x;
+    const u32 warp = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 abs_tok = p.first_tok + tok;
+    const float scale = rsqrtf(float(HEAD_DIM));
+
+    for (u32 i = tid; i < SHARED * HEAD_DIM; i += THREADS) {
+        const u32 r = i / HEAD_DIM;
+        const u32 d = i % HEAD_DIM;
+        q_sh[r][d] = p.q[size_t(abs_tok * HEADS + kv * SHARED + r) * HEAD_DIM + d] * scale;
+    }
+    __syncthreads();
+
+    if (warp < SHARED) {
+        const float *mk = p.mu_k + kv * HEAD_DIM;
+        float b = 0.0f;
+        for (u32 d = lane * 4u; d < HEAD_DIM; d += LANES * 4u) {
+            b += q_sh[warp][d] * mk[d] + q_sh[warp][d + 1u] * mk[d + 1u] + q_sh[warp][d + 2u] * mk[d + 2u]
+                 + q_sh[warp][d + 3u] * mk[d + 3u];
+        }
+        b = warp_sum(b);
+        if (lane == 0u) {
+            p.b_mean[tok * HEADS + kv * SHARED + warp] = b;
+        }
+    }
+
+    if (tid < p.rank_k) {
+        const u16 *wk_base = p.wk + size_t(kv * HEAD_DIM) * size_t(p.rank_k) + tid;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        for (u32 d = 0u; d < HEAD_DIM; d++) {
+            const float w = from_half(wk_base[size_t(d) * size_t(p.rank_k)]);
+            a0 += q_sh[0][d] * w;
+            a1 += q_sh[1][d] * w;
+            a2 += q_sh[2][d] * w;
+        }
+        const size_t base_out = size_t(tok * HEADS + kv * SHARED) * size_t(p.rank_k) + tid;
+        p.q_tilde[base_out] = a0;
+        p.q_tilde[base_out + p.rank_k] = a1;
+        p.q_tilde[base_out + size_t(2u) * p.rank_k] = a2;
+    }
+}
+
+struct KvCodec2Attend {
+    const float *rel;
+    const float *profiles;
+    const unsigned char *code_k;
+    const unsigned char *code_v;
+    const u16 *scale_k;
+    const u16 *scale_v;
+    const float *q_tilde;
+    const float *b_mean;
+    float *scores;
+    float *sums;
+    u32 first_tok;
+    u32 tok_in_chunk;
+    u32 position;
+    u32 sinks;
+    u32 recent;
+    u32 rank_k;
+    u32 rank_v;
+    u32 _pad;
+};
+
+/// Fast per-KV-head online softmax over 32-key blocks of separate dynamic-int4 K and V codes.
+/// WIDTH=8 (24 rows, 2 m16 tiles) for prefill and WIDTH=1 (3 rows, 1 m16 tile) for decode/tail
+/// execute identical per-row math for 0-ULP bit-exact batching.
+/// Grid: (KV_HEADS * KVC_SPLITS, count_w, 1), Threads: 128 (4 warps).
+template <u32 WIDTH>
+FN void kv_codec2_attend_impl(const KvCodec2Attend &p) {
+    constexpr u32 ROWS = WIDTH * SHARED;
+    constexpr u32 M_BLOCKS = (ROWS + 15u) / 16u;
+
+    __shared__ u16 q_sh[ROWS][256];
+    __shared__ unsigned char c_smem[KVC2_KEYS][132];
+    __shared__ float s_sh[ROWS][KVC2_KEYS];
+    __shared__ u16 p_sh[ROWS][KVC2_KEYS];
+    __shared__ float rel_sh[ROWS][REL_DIM];
+    __shared__ float sk_sh[KVC2_KEYS];
+    __shared__ float sv_sh[KVC2_KEYS];
+    __shared__ float b_sh[ROWS];
+    __shared__ u32 t_sh[ROWS];
+    __shared__ u32 comp_end_sh[ROWS];
+    __shared__ float m_sh[ROWS];
+    __shared__ float z_sh[ROWS];
+    __shared__ float alpha_sh[ROWS];
+    __shared__ float beta_sh[ROWS];
+
+    const u32 kv = blockIdx.x / KVC_SPLITS;
+    const u32 split = blockIdx.x % KVC_SPLITS;
+    const u32 tok0 = p.tok_in_chunk + blockIdx.y * WIDTH;
+    const u32 tid = threadIdx.x;
+    const u32 warp = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 gid = lane >> 2;
+    const u32 tid4 = lane & 3u;
+    const u32 half_rk = p.rank_k >> 1;
+    const u32 half_rv = p.rank_v >> 1;
+    const u32 words_rk = half_rk >> 2;
+    const u32 words_rv = half_rv >> 2;
+    const u32 warp_v_dim = warp * 64u;
+    const u32 warp_v_byte = warp * 32u;
+
+    for (u32 idx = tid; idx < ROWS * 256u; idx += 128u) {
+        const u32 r = idx >> 8;
+        const u32 c = idx & 255u;
+        u16 val = 0u;
+        if (c < p.rank_k) {
+            const u32 tok = tok0 + r / SHARED;
+            const u32 h = kv * SHARED + r % SHARED;
+            val = to_half(p.q_tilde[size_t(tok * HEADS + h) * size_t(p.rank_k) + c]);
+        }
+        q_sh[r][c] = val;
+    }
+    if (tid < ROWS) {
+        const u32 tok = tok0 + tid / SHARED;
+        const u32 h = kv * SHARED + tid % SHARED;
+        const u32 t = p.position + p.first_tok + tok;
+        t_sh[tid] = t;
+        comp_end_sh[tid] = (t >= p.sinks + p.recent) ? (t - p.recent + 1u) : p.sinks;
+        b_sh[tid] = p.b_mean[tok * HEADS + h];
+        m_sh[tid] = -1e30f;
+        z_sh[tid] = 0.0f;
+    }
+    for (u32 idx = tid; idx < ROWS * REL_DIM; idx += 128u) {
+        const u32 r = idx / REL_DIM;
+        const u32 d = idx % REL_DIM;
+        const u32 tok = tok0 + r / SHARED;
+        const u32 h = kv * SHARED + r % SHARED;
+        rel_sh[r][d] = p.rel[((p.first_tok + tok) * HEADS + h) * REL_DIM + d];
+    }
+    __syncthreads();
+
+    const u32 max_comp_end = comp_end_sh[ROWS - 1u];
+
+    float o_reg[M_BLOCKS][8][4];
+    UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+        UNROLL for (u32 nt = 0u; nt < 8u; nt++) {
+            o_reg[mb][nt][0] = 0.0f;
+            o_reg[mb][nt][1] = 0.0f;
+            o_reg[mb][nt][2] = 0.0f;
+            o_reg[mb][nt][3] = 0.0f;
+        }
+    }
+
+    const u32 k_base = warp * 8u;
+    const u32 k_tiles = p.rank_k >> 4;
+    for (u32 base = p.sinks + split * KVC2_KEYS; base < max_comp_end; base += KVC_SPLITS * KVC2_KEYS) {
+        const u32 u_count = (max_comp_end - base < KVC2_KEYS) ? (max_comp_end - base) : KVC2_KEYS;
+        if (tid < KVC2_KEYS) {
+            if (tid < u_count) {
+                const size_t s_idx = size_t(base + tid) * KV_HEADS + kv;
+                sk_sh[tid] = from_half(p.scale_k[s_idx]);
+                sv_sh[tid] = from_half(p.scale_v[s_idx]);
+            } else {
+                sk_sh[tid] = 0.0f;
+                sv_sh[tid] = 0.0f;
+            }
+        }
+        for (u32 idx = tid; idx < KVC2_KEYS * words_rk; idx += 128u) {
+            const u32 k = idx / words_rk;
+            const u32 w = idx % words_rk;
+            u32 val = 0u;
+            if (k < u_count) {
+                val = ((const u32 *)(p.code_k + (size_t(base + k) * KV_HEADS + kv) * size_t(half_rk)))[w];
+            }
+            ((u32 *)c_smem[k])[w] = val;
+        }
+        __syncthreads();
+
+        // 1. S[ROWS, 32] = Q[ROWS, rank_k] @ K[32, rank_k]^T (each warp owns 8 complete keys, 0 cross-warp sync!)
+#if __CUDA_ARCH__ >= 800
+        float s_acc[M_BLOCKS][4];
+        UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+            s_acc[mb][0] = 0.0f;
+            s_acc[mb][1] = 0.0f;
+            s_acc[mb][2] = 0.0f;
+            s_acc[mb][3] = 0.0f;
+        }
+        for (u32 kt = 0u; kt < k_tiles; kt++) {
+            const u32 kb = kt * 8u;
+            const u32 b0 = kvc_unpack_pair_h2(c_smem[k_base + gid][kb + tid4]);
+            const u32 b1 = kvc_unpack_pair_h2(c_smem[k_base + gid][kb + tid4 + 4u]);
+            const u32 c0 = kt * 16u + tid4 * 2u;
+            UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+                const u32 r0 = mb * 16u + gid;
+                const u32 r1 = r0 + 8u;
+                const u32 a0 = (r0 < ROWS) ? *(const u32 *)&q_sh[r0][c0] : 0u;
+                const u32 a1 = (r1 < ROWS) ? *(const u32 *)&q_sh[r1][c0] : 0u;
+                const u32 a2 = (r0 < ROWS) ? *(const u32 *)&q_sh[r0][c0 + 8u] : 0u;
+                const u32 a3 = (r1 < ROWS) ? *(const u32 *)&q_sh[r1][c0 + 8u] : 0u;
+                kvc_mma_m16n8k16(
+                    s_acc[mb][0], s_acc[mb][1], s_acc[mb][2], s_acc[mb][3],
+                    a0, a1, a2, a3, b0, b1,
+                    s_acc[mb][0], s_acc[mb][1], s_acc[mb][2], s_acc[mb][3]);
+            }
+        }
+        UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+            const u32 r0 = mb * 16u + gid;
+            const u32 r1 = r0 + 8u;
+            if (r0 < ROWS) {
+                s_sh[r0][k_base + tid4 * 2u] = s_acc[mb][0];
+                s_sh[r0][k_base + tid4 * 2u + 1u] = s_acc[mb][1];
+            }
+            if (r1 < ROWS) {
+                s_sh[r1][k_base + tid4 * 2u] = s_acc[mb][2];
+                s_sh[r1][k_base + tid4 * 2u + 1u] = s_acc[mb][3];
+            }
+        }
+#else
+        UNROLL for (u32 kl = 0u; kl < 8u; kl++) {
+            const u32 kg = k_base + kl;
+            UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+                const u32 r0 = mb * 16u + gid;
+                const u32 r1 = r0 + 8u;
+                float acc0 = 0.0f, acc1 = 0.0f;
+                for (u32 b_idx = tid4; b_idx < half_rk; b_idx += 4u) {
+                    const unsigned char byte = c_smem[kg][b_idx];
+                    const float c0 = float(byte & 0xFu) - 7.5f;
+                    const float c1 = float(byte >> 4) - 7.5f;
+                    const u32 d = b_idx * 2u;
+                    if (r0 < ROWS) {
+                        acc0 = fmaf(from_half(q_sh[r0][d]), c0, fmaf(from_half(q_sh[r0][d + 1u]), c1, acc0));
+                    }
+                    if (r1 < ROWS) {
+                        acc1 = fmaf(from_half(q_sh[r1][d]), c0, fmaf(from_half(q_sh[r1][d + 1u]), c1, acc1));
+                    }
+                }
+                acc0 += __shfl_xor_sync(~0u, acc0, 1);
+                acc0 += __shfl_xor_sync(~0u, acc0, 2);
+                acc1 += __shfl_xor_sync(~0u, acc1, 1);
+                acc1 += __shfl_xor_sync(~0u, acc1, 2);
+                if (tid4 == 0u) {
+                    if (r0 < ROWS) s_sh[r0][kg] = acc0;
+                    if (r1 < ROWS) s_sh[r1][kg] = acc1;
+                }
+            }
+        }
+#endif
+        __syncthreads();
+
+        // 2. Online softmax over 32 keys (1 lane = 1 key, 1 warp per row; 0 serial reduction!)
+        for (u32 r = warp; r < ROWS; r += 4u) {
+            const u32 ce = comp_end_sh[r];
+            const u32 u = base + lane;
+            float sc = -1e30f;
+            if (u < ce) {
+                sc = fmaf(s_sh[r][lane], sk_sh[lane], b_sh[r]);
+                const u32 dist = t_sh[r] - u;
+                if (dist < EXTENT) {
+                    const float *prof = p.profiles + dist * REL_DIM;
+                    float rb = 0.0f;
+                    UNROLL for (u32 d = 0u; d < REL_DIM; d++) {
+                        rb = fmaf(rel_sh[r][d], prof[d], rb);
+                    }
+                    sc += rb;
+                }
+            }
+            if (base < ce) {
+                const float mt = warp_max(sc);
+                const u16 h_e = (u < ce) ? to_half(expf(sc - mt)) : 0u;
+                p_sh[r][lane] = h_e;
+                const float zt = warp_sum(from_half(h_e));
+                if (lane == 0u) {
+                    const float m_old = m_sh[r];
+                    const float m_new = fmaxf(m_old, mt);
+                    const float a = (z_sh[r] > 0.0f) ? expf(m_old - m_new) : 0.0f;
+                    const float b = expf(mt - m_new);
+                    m_sh[r] = m_new;
+                    z_sh[r] = fmaf(a, z_sh[r], b * zt);
+                    alpha_sh[r] = a;
+                    beta_sh[r] = b;
+                }
+            } else {
+                p_sh[r][lane] = 0u;
+                if (lane == 0u) {
+                    alpha_sh[r] = 1.0f;
+                    beta_sh[r] = 0.0f;
+                }
+            }
+        }
+
+        // Load V codes into c_smem in parallel with softmax barrier (K in c_smem is no longer needed).
+        for (u32 idx = tid; idx < KVC2_KEYS * words_rv; idx += 128u) {
+            const u32 k = idx / words_rv;
+            const u32 w = idx % words_rv;
+            u32 val = 0u;
+            if (k < u_count) {
+                val = ((const u32 *)(p.code_v + (size_t(base + k) * KV_HEADS + kv) * size_t(half_rv)))[w];
+            }
+            ((u32 *)c_smem[k])[w] = val;
+        }
+        __syncthreads();
+
+        // 3. O = alpha * O + beta * (P[ROWS, 32] @ (sv * V[32, rank_v])), 64 V-dims per warp.
+        if (warp_v_dim < p.rank_v) {
+#if __CUDA_ARCH__ >= 800
+            const u32 k0 = tid4 * 2u;
+            const u32 k1 = k0 + 1u;
+            const u32 k2 = k0 + 8u;
+            const u32 k3 = k2 + 1u;
+            const u32 k4 = 16u + k0;
+            const u32 k5 = k4 + 1u;
+            const u32 k6 = 16u + k2;
+            const u32 k7 = k6 + 1u;
+            const float sv0 = sv_sh[k0], sv1 = sv_sh[k1], sv2 = sv_sh[k2], sv3 = sv_sh[k3];
+            const float sv4 = sv_sh[k4], sv5 = sv_sh[k5], sv6 = sv_sh[k6], sv7 = sv_sh[k7];
+            UNROLL for (u32 nt = 0u; nt < 8u; nt++) {
+                const u32 dim_in_warp = nt * 8u + gid;
+                const u32 byte_idx = warp_v_byte + (dim_in_warp >> 1);
+                if (byte_idx < half_rv) {
+                    const u32 shift = (dim_in_warp & 1u) << 2;
+                    const u32 vb0 = kvc_pack_half2(
+                        (float((c_smem[k0][byte_idx] >> shift) & 0xFu) - 7.5f) * sv0,
+                        (float((c_smem[k1][byte_idx] >> shift) & 0xFu) - 7.5f) * sv1);
+                    const u32 vb1 = kvc_pack_half2(
+                        (float((c_smem[k2][byte_idx] >> shift) & 0xFu) - 7.5f) * sv2,
+                        (float((c_smem[k3][byte_idx] >> shift) & 0xFu) - 7.5f) * sv3);
+                    const u32 vb2 = kvc_pack_half2(
+                        (float((c_smem[k4][byte_idx] >> shift) & 0xFu) - 7.5f) * sv4,
+                        (float((c_smem[k5][byte_idx] >> shift) & 0xFu) - 7.5f) * sv5);
+                    const u32 vb3 = kvc_pack_half2(
+                        (float((c_smem[k6][byte_idx] >> shift) & 0xFu) - 7.5f) * sv6,
+                        (float((c_smem[k7][byte_idx] >> shift) & 0xFu) - 7.5f) * sv7);
+                    UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+                        const u32 r0 = mb * 16u + gid;
+                        const u32 r1 = r0 + 8u;
+                        const u32 p0 = (r0 < ROWS) ? *(const u32 *)&p_sh[r0][k0] : 0u;
+                        const u32 p1 = (r1 < ROWS) ? *(const u32 *)&p_sh[r1][k0] : 0u;
+                        const u32 p2 = (r0 < ROWS) ? *(const u32 *)&p_sh[r0][k2] : 0u;
+                        const u32 p3 = (r1 < ROWS) ? *(const u32 *)&p_sh[r1][k2] : 0u;
+                        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                        kvc_mma_m16n8k16(d0, d1, d2, d3, p0, p1, p2, p3, vb0, vb1, d0, d1, d2, d3);
+                        const u32 p4 = (r0 < ROWS) ? *(const u32 *)&p_sh[r0][k4] : 0u;
+                        const u32 p5 = (r1 < ROWS) ? *(const u32 *)&p_sh[r1][k4] : 0u;
+                        const u32 p6 = (r0 < ROWS) ? *(const u32 *)&p_sh[r0][k6] : 0u;
+                        const u32 p7 = (r1 < ROWS) ? *(const u32 *)&p_sh[r1][k6] : 0u;
+                        kvc_mma_m16n8k16(d0, d1, d2, d3, p4, p5, p6, p7, vb2, vb3, d0, d1, d2, d3);
+                        if (r0 < ROWS && beta_sh[r0] != 0.0f) {
+                            const float a = alpha_sh[r0], b = beta_sh[r0];
+                            o_reg[mb][nt][0] = fmaf(a, o_reg[mb][nt][0], b * d0);
+                            o_reg[mb][nt][1] = fmaf(a, o_reg[mb][nt][1], b * d1);
+                        }
+                        if (r1 < ROWS && beta_sh[r1] != 0.0f) {
+                            const float a = alpha_sh[r1], b = beta_sh[r1];
+                            o_reg[mb][nt][2] = fmaf(a, o_reg[mb][nt][2], b * d2);
+                            o_reg[mb][nt][3] = fmaf(a, o_reg[mb][nt][3], b * d3);
+                        }
+                    }
+                }
+            }
+#else
+            UNROLL for (u32 nt = 0u; nt < 8u; nt++) {
+                const u32 b_idx = warp_v_byte + nt * 4u + tid4;
+                if (b_idx < half_rv) {
+                    UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+                        const u32 r0 = mb * 16u + gid;
+                        const u32 r1 = r0 + 8u;
+                        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                        for (u32 k = 0u; k < KVC2_KEYS; k++) {
+                            const unsigned char byte = c_smem[k][b_idx];
+                            const float sv = sv_sh[k];
+                            const float v0 = (float(byte & 0xFu) - 7.5f) * sv;
+                            const float v1 = (float(byte >> 4) - 7.5f) * sv;
+                            if (r0 < ROWS) {
+                                const float pv0 = from_half(p_sh[r0][k]);
+                                d0 = fmaf(pv0, v0, d0);
+                                d1 = fmaf(pv0, v1, d1);
+                            }
+                            if (r1 < ROWS) {
+                                const float pv1 = from_half(p_sh[r1][k]);
+                                d2 = fmaf(pv1, v0, d2);
+                                d3 = fmaf(pv1, v1, d3);
+                            }
+                        }
+                        if (r0 < ROWS && beta_sh[r0] != 0.0f) {
+                            const float a = alpha_sh[r0], b = beta_sh[r0];
+                            o_reg[mb][nt][0] = fmaf(a, o_reg[mb][nt][0], b * d0);
+                            o_reg[mb][nt][1] = fmaf(a, o_reg[mb][nt][1], b * d1);
+                        }
+                        if (r1 < ROWS && beta_sh[r1] != 0.0f) {
+                            const float a = alpha_sh[r1], b = beta_sh[r1];
+                            o_reg[mb][nt][2] = fmaf(a, o_reg[mb][nt][2], b * d2);
+                            o_reg[mb][nt][3] = fmaf(a, o_reg[mb][nt][3], b * d3);
+                        }
+                    }
+                }
+            }
+#endif
+        }
+        __syncthreads();
+    }
+
+    if (tid < ROWS) {
+        const u32 tok = tok0 + tid / SHARED;
+        const u32 h = kv * SHARED + tid % SHARED;
+        const size_t sc_base = size_t((tok * HEADS + h) * KVC_SPLITS + split) * 2u;
+        p.scores[sc_base] = m_sh[tid];
+        p.scores[sc_base + 1u] = z_sh[tid];
+    }
+    if (warp_v_dim < p.rank_v) {
+        UNROLL for (u32 mb = 0u; mb < M_BLOCKS; mb++) {
+            const u32 r0 = mb * 16u + gid;
+            const u32 r1 = r0 + 8u;
+            const u32 tok_r0 = tok0 + r0 / SHARED;
+            const u32 h_r0 = kv * SHARED + r0 % SHARED;
+            const u32 tok_r1 = tok0 + r1 / SHARED;
+            const u32 h_r1 = kv * SHARED + r1 % SHARED;
+            const size_t off0 = size_t((tok_r0 * HEADS + h_r0) * KVC_SPLITS + split) * size_t(p.rank_v);
+            const size_t off1 = size_t((tok_r1 * HEADS + h_r1) * KVC_SPLITS + split) * size_t(p.rank_v);
+            UNROLL for (u32 nt = 0u; nt < 8u; nt++) {
+                const u32 col = warp_v_dim + nt * 8u + tid4 * 2u;
+                if (col < p.rank_v) {
+                    if (r0 < ROWS) {
+                        p.sums[off0 + col] = o_reg[mb][nt][0];
+                        p.sums[off0 + col + 1u] = o_reg[mb][nt][1];
+                    }
+                    if (r1 < ROWS) {
+                        p.sums[off1 + col] = o_reg[mb][nt][2];
+                        p.sums[off1 + col + 1u] = o_reg[mb][nt][3];
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) kv_codec2_attend_w8(KvCodec2Attend p) {
+    kv_codec2_attend_impl<8u>(p);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) kv_codec2_attend_w4(KvCodec2Attend p) {
+    kv_codec2_attend_impl<4u>(p);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) kv_codec2_attend_w2(KvCodec2Attend p) {
+    kv_codec2_attend_impl<2u>(p);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) kv_codec2_attend_w1(KvCodec2Attend p) {
+    kv_codec2_attend_impl<1u>(p);
+}

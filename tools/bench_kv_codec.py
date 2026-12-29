@@ -126,8 +126,8 @@ def parse_modes(spec: str) -> list[tuple[str, int]]:
         if not item:
             continue
         kind, ctx_s = item.split(":", 1)
-        if kind not in ("k8v8", "k16v16", "codec"):
-            raise SystemExit(f"unknown mode '{kind}' (expected k8v8, k16v16, or codec)")
+        if kind not in ("k8v8", "k16v16", "k4v4", "codec"):
+            raise SystemExit(f"unknown mode '{kind}' (expected k8v8, k16v16, k4v4, or codec)")
         out.append((kind, int(ctx_s)))
     return out
 
@@ -162,6 +162,8 @@ def run_one(
         cmd.extend(["--kv-bits", "8"])
     elif kind == "k16v16":
         cmd.extend(["--kv-bits", "16"])
+    elif kind == "k4v4":
+        cmd.extend(["--kv-bits", "4"])
     elif kind == "codec":
         if not codec:
             raise SystemExit("--codec <FILE> is required for 'codec' mode")

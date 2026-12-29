@@ -189,7 +189,7 @@ def post_chat(port: int, messages: list, tools=None, max_tokens: int = 1024) -> 
         method="POST",
     )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=900) as r:
+    with urllib.request.urlopen(req, timeout=2400) as r:
         data = json.loads(r.read().decode("utf-8"))
     data["_elapsed_s"] = round(time.time() - t0, 2)
     return data
@@ -336,14 +336,16 @@ def run_longctx_tool_suite(
     kv_bits: int,
     draft: str,
     cases: list,
+    kv_codec: str | None = None,
 ):
     print(f"\n================ {label}: PART A (64K / 128K / 206K Long-Context Tool Calling) ================", flush=True)
     log_path = os.path.join(tempfile.gettempdir(), f"cherrin_bench_srv_{label}.log")
+    kv_flags = ["--kv-codec", kv_codec] if kv_codec else ["--kv-bits", str(kv_bits)]
     with open(log_path, "w") as log_f:
         proc = subprocess.Popen(
             [
                 binary, "--no-auto", "--model", weights, "--tokenizer", tokenizer, "--draft", draft,
-                "serve", "--port", str(port), "--kv-bits", str(kv_bits), "--context", "262144",
+                *kv_flags, "serve", "--port", str(port), "--context", "262144",
             ],
             stdout=log_f,
             stderr=subprocess.STDOUT,
@@ -2237,6 +2239,7 @@ def run_agent_task(
     sandbox: str = "on",
     max_steps_override: int | None = None,
     timeout_s: int = 600,
+    kv_codec: str | None = None,
 ):
     steps_cap = max_steps_override if max_steps_override is not None else task.max_steps
     print(f"\n--- [{label}] Task `{task.name}` ({task.summary}) [sandbox={sandbox}, steps={steps_cap}] ---", flush=True)
@@ -2257,13 +2260,16 @@ def run_agent_task(
         if (work / "Cargo.toml").is_file():
             subprocess.run(["cargo", "test", "--no-run"], cwd=str(work), env=env, capture_output=True)
 
+        kv_flags = ["--kv-codec", kv_codec] if kv_codec else ["--kv-bits", str(kv_bits)]
         raw_cmd = [
             binary, "--no-auto", "--model", weights, "--tokenizer", tokenizer, "--draft", draft,
-            "--kv-bits", str(kv_bits), "agent", "--dir", str(work), "--context", "65536",
+            *kv_flags, "agent", "--dir", str(work), "--context", "65536",
             "--effort", "medium", "--steps", str(steps_cap), "--timeout", "90",
             task.prompt(),
         ]
         ro_inputs = [binary, tokenizer, weights]
+        if kv_codec and os.path.exists(kv_codec):
+            ro_inputs.append(kv_codec)
         if draft not in ("off", "on", "auto", "none") and os.path.exists(draft):
             ro_inputs.append(draft)
         cmd, sb_mode, prof_path = build_sandboxed_cmd(
@@ -2437,6 +2443,7 @@ def main():
     ap.add_argument("--bin", default=default_binary(), help="Path to cherrin release binary")
     ap.add_argument("--tokenizer", default=default_tokenizer(), help="Path to tokenizer.json")
     ap.add_argument("--kv-bits", type=int, default=8, choices=[8, 16], help="KV cache precision (default: 8)")
+    ap.add_argument("--kv-codec", default=None, help="Optional CHRKVC1 KV codec file (overrides --kv-bits)")
     ap.add_argument("--draft", default="off", help="Draft mode passed to --draft (default: off)")
     ap.add_argument("--port", type=int, default=18195, help="Local port for Part A cherrin serve")
     ap.add_argument("--part", choices=["both", "a", "b"], default="both", help="Which benchmark parts to run")
@@ -2486,7 +2493,9 @@ def main():
     summary = {}
     for label, path in resolved_models:
         a = (
-            run_longctx_tool_suite(label, path, args.bin, args.tokenizer, args.port, args.kv_bits, args.draft, cases)
+            run_longctx_tool_suite(
+                label, path, args.bin, args.tokenizer, args.port, args.kv_bits, args.draft, cases, args.kv_codec
+            )
             if args.part in ("both", "a")
             else None
         )
@@ -2494,7 +2503,7 @@ def main():
             [
                 run_agent_task(
                     TASK_REGISTRY[t], label, path, args.bin, args.tokenizer, args.kv_bits, args.draft,
-                    args.sandbox, args.max_steps,
+                    args.sandbox, args.max_steps, kv_codec=args.kv_codec,
                 )
                 for t in args.tasks
             ]

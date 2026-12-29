@@ -912,6 +912,8 @@ fn kv_codec_batches_and_rewind_are_bit_exact() {
                     group: g,
                     run: r,
                     rank,
+                    rank_k: 0,
+                    rank_v: 0,
                     wk_f16: (0..KV_DIM * rank)
                         .map(|_| half::f16::from_f32(next_f32()).to_bits())
                         .collect(),
@@ -927,8 +929,12 @@ fn kv_codec_batches_and_rewind_are_bit_exact() {
                 full_indices,
                 runs,
                 rank,
+                rank_k: 0,
+                rank_v: 0,
                 enc_f16,
                 enc_bias,
+                enc_v_f16: Vec::new(),
+                enc_v_bias: Vec::new(),
             });
         }
         let path = std::env::temp_dir().join(format!("cherrin_kvc_gpu_test_{}.codec", std::process::id()));

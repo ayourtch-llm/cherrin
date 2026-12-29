@@ -108,13 +108,14 @@ enum KvChoice {
     Bits16,
     Bits8,
     Bits8All,
+    Bits4,
 }
 
 impl KvChoice {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn to_format(self) -> KvFormat {
         match self {
-            Self::Bits16 => KvFormat::Bits16,
+            Self::Bits16 | Self::Bits4 => KvFormat::Bits16,
             Self::Bits8 => KvFormat::Bits8,
             Self::Bits8All => KvFormat::Bits8All,
         }
@@ -126,7 +127,8 @@ fn parse_kv_bits(s: &str) -> std::result::Result<KvChoice, String> {
         "16" => Ok(KvChoice::Bits16),
         "8" => Ok(KvChoice::Bits8),
         "8-all" | "8all" | "all8" => Ok(KvChoice::Bits8All),
-        _ => Err("keys and values can be 16, 8, or 8-all".into()),
+        "4" => Ok(KvChoice::Bits4),
+        _ => Err("keys and values can be 16, 8, 8-all, or 4".into()),
     }
 }
 
@@ -186,8 +188,8 @@ struct Cli {
     #[arg(long, global = true, env = "CHERRIN_TOKENIZER", value_name = "FILE")]
     tokenizer: Option<PathBuf>,
 
-    /// KV cache precision: 16 (FP16), 8 (8-bit full layers), or 8-all (8-bit all 48 layers).
-    #[arg(long, global = true, value_parser = parse_kv_bits, value_name = "16|8|8-all")]
+    /// KV cache precision: 16 (FP16), 8 (8-bit full layers), 8-all (8-bit all 48 layers), or 4 (data-free Hadamard-128 int4 full layers).
+    #[arg(long, global = true, value_parser = parse_kv_bits, value_name = "16|8|8-all|4")]
     kv_bits: Option<KvChoice>,
 
     /// Clean-room `CHRKVC1` cross-layer int4 KV codec file for full-attention layers.
@@ -873,18 +875,28 @@ fn main() -> Result<()> {
         })
         .collect::<Result<_>>()?;
     let tokenizer_path = models::resolve_tokenizer(cli.tokenizer.as_deref(), &model_path, &cli.models_dir);
-    let kv_codec = cli
-        .kv_codec
-        .as_ref()
-        .map(|p| {
-            let loaded = cherrin::kv_codec::KvCodec::load(p)?;
-            anyhow::Ok((p.clone(), loaded))
-        })
-        .transpose()?;
+    let kv_codec = if cli.kv_bits == Some(KvChoice::Bits4) {
+        ensure!(
+            cli.kv_codec.is_none(),
+            "cannot combine --kv-bits 4 with --kv-codec (choose either built-in 4-bit Hadamard or a custom .codec file)"
+        );
+        Some((
+            PathBuf::from("built-in:hadamard-128"),
+            cherrin::kv_codec::KvCodec::hadamard_universal(),
+        ))
+    } else {
+        cli.kv_codec
+            .as_ref()
+            .map(|p| {
+                let loaded = cherrin::kv_codec::KvCodec::load(p)?;
+                anyhow::Ok((p.clone(), loaded))
+            })
+            .transpose()?
+    };
     if kv_codec.is_some() {
         ensure!(
             cli.device == Device::Gpu,
-            "--kv-codec currently requires GPU execution (--device gpu)"
+            "--kv-bits 4 / --kv-codec currently requires GPU execution (--device gpu)"
         );
     }
 
@@ -1523,7 +1535,11 @@ fn serve(setup: Setup, args: &ServeArgs) -> Result<()> {
         } else {
             (None, None)
         };
-        let kv_bits = gpu.kv_format.bits() as u8;
+        let kv_bits = if setup.kv_codec.is_some() {
+            4
+        } else {
+            gpu.kv_format.bits() as u8
+        };
         let vision_mode = if !sees {
             "off"
         } else if vision_on_gpu {
@@ -3353,6 +3369,8 @@ mod tests {
         assert_eq!(b.device, Device::Cpu);
         let c = Cli::try_parse_from(["cherrin", "generate", "hi", "--kv-bits", "8-all"]).unwrap();
         assert_eq!(c.kv_bits, Some(KvChoice::Bits8All));
+        let d = Cli::try_parse_from(["cherrin", "serve", "--kv-bits", "4", "--context", "524288"]).unwrap();
+        assert_eq!(d.kv_bits, Some(KvChoice::Bits4));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3414,7 +3432,7 @@ mod tests {
         assert!((args.presence_penalty - 0.8).abs() < 1e-6);
         assert!((args.frequency_penalty + 0.2).abs() < 1e-6);
 
-        assert!(Cli::try_parse_from(["cherrin", "serve", "--kv-bits", "4"]).is_err());
+        assert!(Cli::try_parse_from(["cherrin", "serve", "--kv-bits", "3"]).is_err());
         assert!(Cli::try_parse_from(["cherrin", "serve", "--slots", "0"]).is_err());
         assert!(Cli::try_parse_from(["cherrin", "serve", "--slots", "17"]).is_err());
         assert!(Cli::try_parse_from(["cherrin", "serve", "--presence-penalty", "2.5"]).is_err());

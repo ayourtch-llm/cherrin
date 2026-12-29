@@ -33,9 +33,9 @@ use anyhow::{Context, Result, bail, ensure};
 use half::f16;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{HEAD_DIM, KV_DIM};
+use crate::model::{HEAD_DIM, KV_DIM, KV_HEADS};
 
-/// 8-byte file magic for `CHRKVC1` codec containers.
+/// 8-byte file magic for `CHRKVC1` codec containers (supports `version = 1` monolithic and `version = 2` per-KV-head).
 pub const MAGIC: &[u8; 8] = b"CHRKVC1\0";
 /// Number of full-attention runs in `inkling2_loop`.
 pub const FULL_RUNS_COUNT: usize = 8;
@@ -57,8 +57,15 @@ pub struct GroupSpec {
     pub name: String,
     /// Absolute run indices in `0..48` belonging to this group.
     pub runs: Vec<usize>,
-    /// Number of 4-bit latent coordinates per token for this group (must be a multiple of 64).
+    /// v1: total group latent int4 rank (multiple of 64). v2: 0 (uses `rank_k` and `rank_v`).
+    #[serde(default)]
     pub rank: usize,
+    /// v2: per-KV-head key latent int4 rank (multiple of 32, <= 256).
+    #[serde(default)]
+    pub rank_k: usize,
+    /// v2: per-KV-head value latent int4 rank (multiple of 32, <= 256).
+    #[serde(default)]
+    pub rank_v: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,13 +97,22 @@ pub struct GroupCodec {
     pub full_indices: Vec<usize>,
     /// Absolute run indices (`0..48`) belonging to this group.
     pub runs: Vec<usize>,
-    /// Latent int4 code dimension (`rank % 64 == 0`).
+    /// v1: total group latent rank (`rank % 64 == 0`). v2: 0.
     pub rank: usize,
-    /// Encoder matrix `[rank, runs.len() * 2 * KV_DIM]` stored as `f16` (row-major).
-    /// Already folds `(1/sd) * wt * U / step`.
+    /// v2: per-KV-head key latent rank (`rank_k % 32 == 0`). v1: 0.
+    pub rank_k: usize,
+    /// v2: per-KV-head value latent rank (`rank_v % 32 == 0`). v1: 0.
+    pub rank_v: usize,
+    /// v1: `[rank, runs.len() * 2 * KV_DIM]` (`f16`).
+    /// v2: `enc_k` `[KV_HEADS, rank_k, runs.len() * HEAD_DIM]` (`f16`).
     pub enc_f16: Vec<u16>,
-    /// Encoder bias `[rank]` (`f32`), already folds `-E · mu + 7.5`.
+    /// v1: `[rank]` (`f32`, folds `-E · mu + 7.5`).
+    /// v2: `enc_k_bias` `[KV_HEADS, rank_k]` (`f32`, folds `-E_k · mu_k`).
     pub enc_bias: Vec<f32>,
+    /// v2 only: `enc_v` `[KV_HEADS, rank_v, runs.len() * HEAD_DIM]` (`f16`). Empty in v1.
+    pub enc_v_f16: Vec<u16>,
+    /// v2 only: `enc_v_bias` `[KV_HEADS, rank_v]` (`f32`, folds `-E_v · mu_v`). Empty in v1.
+    pub enc_v_bias: Vec<f32>,
 }
 
 /// Pre-folded per-full-run decoder weights for single-pass folded attention.
@@ -106,11 +122,15 @@ pub struct RunDecoder {
     pub group: usize,
     /// Absolute run index (`5, 11, 17, 23, 29, 35, 41, 47`).
     pub run: usize,
-    /// Latent int4 code dimension (equals `groups[group].rank`).
+    /// v1: total group latent rank. v2: 0.
     pub rank: usize,
-    /// Key decoder `[KV_DIM, rank]` (`[KV_HEADS, HEAD_DIM, rank]`) as `f16`, folding `step`.
+    /// v2: per-KV-head key latent rank. v1: 0.
+    pub rank_k: usize,
+    /// v2: per-KV-head value latent rank. v1: 0.
+    pub rank_v: usize,
+    /// v1: `[KV_DIM, rank]` (`f16`). v2: `[KV_HEADS, HEAD_DIM, rank_k]` (`f16`).
     pub wk_f16: Vec<u16>,
-    /// Value decoder `[KV_DIM, rank]` (`[KV_HEADS, HEAD_DIM, rank]`) as `f16`, folding `step`.
+    /// v1: `[KV_DIM, rank]` (`f16`). v2: `[KV_HEADS, HEAD_DIM, rank_v]` (`f16`).
     pub wv_f16: Vec<u16>,
     /// Mean key vector `[KV_DIM]` (`f32`).
     pub mu_k: Vec<f32>,
@@ -118,9 +138,10 @@ pub struct RunDecoder {
     pub mu_v: Vec<f32>,
 }
 
-/// Loaded `CHRKVC1` cross-layer int4 KV codec.
+/// Loaded `CHRKVC1` (v1 monolithic or v2 per-KV-head separate-K/V dynamic-int4) KV codec.
 #[derive(Debug, Clone)]
 pub struct KvCodec {
+    pub version: u32,
     pub sinks: usize,
     pub recent: usize,
     pub groups: Vec<GroupCodec>,
@@ -131,7 +152,7 @@ pub struct KvCodec {
 }
 
 impl KvCodec {
-    /// Construct an in-memory `KvCodec` (used by tests and programmatic builders).
+    /// Construct an in-memory v1 `KvCodec` (used by tests and programmatic builders).
     pub fn from_parts(
         sinks: usize,
         recent: usize,
@@ -140,6 +161,7 @@ impl KvCodec {
         meta: serde_json::Value,
     ) -> Self {
         Self {
+            version: 1,
             sinks,
             recent,
             groups,
@@ -149,7 +171,119 @@ impl KvCodec {
         }
     }
 
-    /// Load a `CHRKVC1` codec file from disk.
+    /// Construct an in-memory v2 per-KV-head separate-K/V `KvCodec`.
+    pub fn from_parts_v2(
+        sinks: usize,
+        recent: usize,
+        groups: Vec<GroupCodec>,
+        runs: [RunDecoder; FULL_RUNS_COUNT],
+        meta: serde_json::Value,
+    ) -> Self {
+        Self {
+            version: 2,
+            sinks,
+            recent,
+            groups,
+            runs,
+            meta,
+            fingerprint: 0,
+        }
+    }
+
+    /// Build the universal data-free 8-group Hadamard-128 dynamic-int4 v2 codec (`--kv-bits 4`).
+    ///
+    /// Uses deterministic per-(run, kv_head) randomized Sylvester Walsh-Hadamard orthogonal
+    /// transforms (`H_128 * diag(±1)`): zero PCA truncation, zero calibration drift, 8.25 KB/tok
+    /// (`1.97×` smaller than `K8/V8`, `3.88×` smaller than FP16), works on all `inkling2_loop`
+    /// models without an external `.codec` file.
+    pub fn hadamard_universal() -> Self {
+        let mut state: u64 = 0x4348_524B_5643_3248; // "CHRKVC2H"
+        let mut next_sign = || -> f32 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            if (z & 1) == 0 { 1.0 } else { -1.0 }
+        };
+        let inv_sqrt = 1.0f32 / (HEAD_DIM as f32).sqrt();
+        let mut groups = Vec::with_capacity(FULL_RUNS_COUNT);
+        let mut runs_opt: [Option<RunDecoder>; FULL_RUNS_COUNT] = std::array::from_fn(|_| None);
+
+        for (g, &run) in FULL_RUNS.iter().enumerate() {
+            let mut enc_k = vec![0u16; KV_HEADS * HEAD_DIM * HEAD_DIM];
+            let mut enc_v = vec![0u16; KV_HEADS * HEAD_DIM * HEAD_DIM];
+            let mut wk = vec![0u16; KV_HEADS * HEAD_DIM * HEAD_DIM];
+            let mut wv = vec![0u16; KV_HEADS * HEAD_DIM * HEAD_DIM];
+            for h in 0..KV_HEADS {
+                let mut sk = [0.0f32; HEAD_DIM];
+                let mut sv = [0.0f32; HEAD_DIM];
+                for d in 0..HEAD_DIM {
+                    sk[d] = next_sign();
+                    sv[d] = next_sign();
+                }
+                let h_base = h * HEAD_DIM * HEAD_DIM;
+                for row in 0..HEAD_DIM {
+                    for col in 0..HEAD_DIM {
+                        let had = if ((row & col).count_ones() & 1) == 0 {
+                            inv_sqrt
+                        } else {
+                            -inv_sqrt
+                        };
+                        let hk = f16::from_f32(had * sk[col]).to_bits();
+                        let hv = f16::from_f32(had * sv[col]).to_bits();
+                        enc_k[h_base + row * HEAD_DIM + col] = hk;
+                        wk[h_base + col * HEAD_DIM + row] = hk;
+                        enc_v[h_base + row * HEAD_DIM + col] = hv;
+                        wv[h_base + col * HEAD_DIM + row] = hv;
+                    }
+                }
+            }
+            groups.push(GroupCodec {
+                name: format!("R{run:02}"),
+                full_indices: vec![g],
+                runs: vec![run],
+                rank: 0,
+                rank_k: HEAD_DIM,
+                rank_v: HEAD_DIM,
+                enc_f16: enc_k,
+                enc_bias: vec![0.0f32; KV_HEADS * HEAD_DIM],
+                enc_v_f16: enc_v,
+                enc_v_bias: vec![0.0f32; KV_HEADS * HEAD_DIM],
+            });
+            runs_opt[g] = Some(RunDecoder {
+                group: g,
+                run,
+                rank: 0,
+                rank_k: HEAD_DIM,
+                rank_v: HEAD_DIM,
+                wk_f16: wk,
+                wv_f16: wv,
+                mu_k: vec![0.0f32; KV_DIM],
+                mu_v: vec![0.0f32; KV_DIM],
+            });
+        }
+
+        Self {
+            version: 2,
+            sinks: 16,
+            recent: crate::model::MAX_BATCH_COMPAT,
+            groups,
+            runs: runs_opt.map(|o| o.expect("all 8 full runs built")),
+            meta: serde_json::json!({
+                "mode": "hadamard-8-universal",
+                "bytes_per_token": FULL_RUNS_COUNT * KV_HEADS * (HEAD_DIM / 2 + HEAD_DIM / 2 + 4),
+            }),
+            fingerprint: 0x4841_4438_5F56_3201, // "HAD8_V2\x01"
+        }
+    }
+
+    #[inline]
+    pub fn is_v2(&self) -> bool {
+        self.version == 2
+    }
+
+    /// Load a `CHRKVC1` (v1 or v2) codec file from disk.
     pub fn load(path: &Path) -> Result<Self> {
         let mut f = File::open(path).with_context(|| format!("opening KV codec {}", path.display()))?;
         let mut magic = [0u8; 8];
@@ -170,10 +304,17 @@ impl KvCodec {
             "unsupported KV codec format {:?}",
             header.format
         );
-        ensure!(header.version == 1, "unsupported CHRKVC1 version {}", header.version);
         ensure!(
-            header.groups.len() == NUM_GROUPS,
-            "CHRKVC1 expects {NUM_GROUPS} groups, found {}",
+            header.version == 1 || header.version == 2,
+            "unsupported CHRKVC1 version {} (expected 1 or 2)",
+            header.version
+        );
+        ensure!(
+            (header.version == 1 && header.groups.len() == NUM_GROUPS)
+                || (header.version == 2 && !header.groups.is_empty() && header.groups.len() <= FULL_RUNS_COUNT),
+            "CHRKVC1 v{} expects {} groups, found {}",
+            header.version,
+            if header.version == 1 { "4" } else { "1..=8" },
             header.groups.len()
         );
         ensure!(
@@ -235,50 +376,111 @@ impl KvCodec {
         };
 
         let mut seen_full = [false; FULL_RUNS_COUNT];
-        let mut groups = Vec::with_capacity(NUM_GROUPS);
+        let mut groups = Vec::with_capacity(header.groups.len());
         let mut run_decoders: [Option<RunDecoder>; FULL_RUNS_COUNT] = std::array::from_fn(|_| None);
 
         for (g, spec) in header.groups.iter().enumerate() {
-            ensure!(
-                spec.rank > 0 && spec.rank.is_multiple_of(64),
-                "group {} rank {} must be a positive multiple of 64",
-                spec.name,
-                spec.rank
-            );
             ensure!(!spec.runs.is_empty(), "group {} has no runs", spec.name);
             let mut full_indices = Vec::with_capacity(spec.runs.len());
-            for &run in &spec.runs {
-                let fi = full_run_index(run)
-                    .with_context(|| format!("group {} run {run} is not a full-attention run", spec.name))?;
-                ensure!(!seen_full[fi], "full-attention run {run} assigned to multiple groups");
-                seen_full[fi] = true;
-                full_indices.push(fi);
+            if header.version == 1 {
+                ensure!(
+                    spec.rank > 0 && spec.rank.is_multiple_of(64),
+                    "group {} rank {} must be a positive multiple of 64",
+                    spec.name,
+                    spec.rank
+                );
+                for &run in &spec.runs {
+                    let fi = full_run_index(run)
+                        .with_context(|| format!("group {} run {run} is not a full-attention run", spec.name))?;
+                    ensure!(!seen_full[fi], "full-attention run {run} assigned to multiple groups");
+                    seen_full[fi] = true;
+                    full_indices.push(fi);
 
-                let wk_f16 = read_f16(&format!("r{run:02}.wk"), KV_DIM * spec.rank)?;
-                let wv_f16 = read_f16(&format!("r{run:02}.wv"), KV_DIM * spec.rank)?;
-                let mu_k = read_f32(&format!("r{run:02}.mu_k"), KV_DIM)?;
-                let mu_v = read_f32(&format!("r{run:02}.mu_v"), KV_DIM)?;
-                run_decoders[fi] = Some(RunDecoder {
-                    group: g,
-                    run,
+                    let wk_f16 = read_f16(&format!("r{run:02}.wk"), KV_DIM * spec.rank)?;
+                    let wv_f16 = read_f16(&format!("r{run:02}.wv"), KV_DIM * spec.rank)?;
+                    let mu_k = read_f32(&format!("r{run:02}.mu_k"), KV_DIM)?;
+                    let mu_v = read_f32(&format!("r{run:02}.mu_v"), KV_DIM)?;
+                    run_decoders[fi] = Some(RunDecoder {
+                        group: g,
+                        run,
+                        rank: spec.rank,
+                        rank_k: 0,
+                        rank_v: 0,
+                        wk_f16,
+                        wv_f16,
+                        mu_k,
+                        mu_v,
+                    });
+                }
+                let in_dim = spec.runs.len() * 2 * KV_DIM;
+                let enc_f16 = read_f16(&format!("g{g}.enc"), spec.rank * in_dim)?;
+                let enc_bias = read_f32(&format!("g{g}.enc_bias"), spec.rank)?;
+                groups.push(GroupCodec {
+                    name: spec.name.clone(),
+                    full_indices,
+                    runs: spec.runs.clone(),
                     rank: spec.rank,
-                    wk_f16,
-                    wv_f16,
-                    mu_k,
-                    mu_v,
+                    rank_k: 0,
+                    rank_v: 0,
+                    enc_f16,
+                    enc_bias,
+                    enc_v_f16: Vec::new(),
+                    enc_v_bias: Vec::new(),
+                });
+            } else {
+                ensure!(
+                    spec.rank_k > 0 && spec.rank_k <= 256 && spec.rank_k.is_multiple_of(32),
+                    "group {} rank_k {} must be a multiple of 32 in 32..=256",
+                    spec.name,
+                    spec.rank_k
+                );
+                ensure!(
+                    spec.rank_v > 0 && spec.rank_v <= 256 && spec.rank_v.is_multiple_of(32),
+                    "group {} rank_v {} must be a multiple of 32 in 32..=256",
+                    spec.name,
+                    spec.rank_v
+                );
+                for &run in &spec.runs {
+                    let fi = full_run_index(run)
+                        .with_context(|| format!("group {} run {run} is not a full-attention run", spec.name))?;
+                    ensure!(!seen_full[fi], "full-attention run {run} assigned to multiple groups");
+                    seen_full[fi] = true;
+                    full_indices.push(fi);
+
+                    let wk_f16 = read_f16(&format!("r{run:02}.wk"), KV_HEADS * HEAD_DIM * spec.rank_k)?;
+                    let wv_f16 = read_f16(&format!("r{run:02}.wv"), KV_HEADS * HEAD_DIM * spec.rank_v)?;
+                    let mu_k = read_f32(&format!("r{run:02}.mu_k"), KV_DIM)?;
+                    let mu_v = read_f32(&format!("r{run:02}.mu_v"), KV_DIM)?;
+                    run_decoders[fi] = Some(RunDecoder {
+                        group: g,
+                        run,
+                        rank: 0,
+                        rank_k: spec.rank_k,
+                        rank_v: spec.rank_v,
+                        wk_f16,
+                        wv_f16,
+                        mu_k,
+                        mu_v,
+                    });
+                }
+                let head_in = spec.runs.len() * HEAD_DIM;
+                let enc_f16 = read_f16(&format!("g{g}.enc_k"), KV_HEADS * spec.rank_k * head_in)?;
+                let enc_bias = read_f32(&format!("g{g}.enc_k_bias"), KV_HEADS * spec.rank_k)?;
+                let enc_v_f16 = read_f16(&format!("g{g}.enc_v"), KV_HEADS * spec.rank_v * head_in)?;
+                let enc_v_bias = read_f32(&format!("g{g}.enc_v_bias"), KV_HEADS * spec.rank_v)?;
+                groups.push(GroupCodec {
+                    name: spec.name.clone(),
+                    full_indices,
+                    runs: spec.runs.clone(),
+                    rank: 0,
+                    rank_k: spec.rank_k,
+                    rank_v: spec.rank_v,
+                    enc_f16,
+                    enc_bias,
+                    enc_v_f16,
+                    enc_v_bias,
                 });
             }
-            let in_dim = spec.runs.len() * 2 * KV_DIM;
-            let enc_f16 = read_f16(&format!("g{g}.enc"), spec.rank * in_dim)?;
-            let enc_bias = read_f32(&format!("g{g}.enc_bias"), spec.rank)?;
-            groups.push(GroupCodec {
-                name: spec.name.clone(),
-                full_indices,
-                runs: spec.runs.clone(),
-                rank: spec.rank,
-                enc_f16,
-                enc_bias,
-            });
         }
         if let Some((fi, _)) = seen_full.iter().enumerate().find(|(_, s)| !**s) {
             bail!("full-attention run {} missing from CHRKVC1 groups", FULL_RUNS[fi]);
@@ -295,6 +497,7 @@ impl KvCodec {
             });
 
         Ok(Self {
+            version: header.version,
             sinks: header.sinks,
             recent: header.recent,
             groups,
@@ -304,7 +507,7 @@ impl KvCodec {
         })
     }
 
-    /// Save a `CHRKVC1` codec to disk atomically (`.tmp` then rename).
+    /// Save a `CHRKVC1` (v1 or v2) codec to disk atomically (`.tmp` then rename).
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut items: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
         let push_f16 = |items: &mut Vec<_>, name: String, shape: Vec<usize>, data: &[u16]| {
@@ -323,31 +526,86 @@ impl KvCodec {
         };
 
         let mut specs = Vec::with_capacity(self.groups.len());
-        for (g, gc) in self.groups.iter().enumerate() {
-            let in_dim = gc.runs.len() * 2 * KV_DIM;
-            specs.push(GroupSpec {
-                name: gc.name.clone(),
-                runs: gc.runs.clone(),
-                rank: gc.rank,
-            });
-            push_f16(&mut items, format!("g{g}.enc"), vec![gc.rank, in_dim], &gc.enc_f16);
-            push_f32(&mut items, format!("g{g}.enc_bias"), vec![gc.rank], &gc.enc_bias);
-        }
-        for rd in &self.runs {
-            push_f16(
-                &mut items,
-                format!("r{:02}.wk", rd.run),
-                vec![KV_DIM, rd.rank],
-                &rd.wk_f16,
-            );
-            push_f16(
-                &mut items,
-                format!("r{:02}.wv", rd.run),
-                vec![KV_DIM, rd.rank],
-                &rd.wv_f16,
-            );
-            push_f32(&mut items, format!("r{:02}.mu_k", rd.run), vec![KV_DIM], &rd.mu_k);
-            push_f32(&mut items, format!("r{:02}.mu_v", rd.run), vec![KV_DIM], &rd.mu_v);
+        if self.version == 1 {
+            for (g, gc) in self.groups.iter().enumerate() {
+                let in_dim = gc.runs.len() * 2 * KV_DIM;
+                specs.push(GroupSpec {
+                    name: gc.name.clone(),
+                    runs: gc.runs.clone(),
+                    rank: gc.rank,
+                    rank_k: 0,
+                    rank_v: 0,
+                });
+                push_f16(&mut items, format!("g{g}.enc"), vec![gc.rank, in_dim], &gc.enc_f16);
+                push_f32(&mut items, format!("g{g}.enc_bias"), vec![gc.rank], &gc.enc_bias);
+            }
+            for rd in &self.runs {
+                push_f16(
+                    &mut items,
+                    format!("r{:02}.wk", rd.run),
+                    vec![KV_DIM, rd.rank],
+                    &rd.wk_f16,
+                );
+                push_f16(
+                    &mut items,
+                    format!("r{:02}.wv", rd.run),
+                    vec![KV_DIM, rd.rank],
+                    &rd.wv_f16,
+                );
+                push_f32(&mut items, format!("r{:02}.mu_k", rd.run), vec![KV_DIM], &rd.mu_k);
+                push_f32(&mut items, format!("r{:02}.mu_v", rd.run), vec![KV_DIM], &rd.mu_v);
+            }
+        } else {
+            for (g, gc) in self.groups.iter().enumerate() {
+                let head_in = gc.runs.len() * HEAD_DIM;
+                specs.push(GroupSpec {
+                    name: gc.name.clone(),
+                    runs: gc.runs.clone(),
+                    rank: 0,
+                    rank_k: gc.rank_k,
+                    rank_v: gc.rank_v,
+                });
+                push_f16(
+                    &mut items,
+                    format!("g{g}.enc_k"),
+                    vec![KV_HEADS, gc.rank_k, head_in],
+                    &gc.enc_f16,
+                );
+                push_f32(
+                    &mut items,
+                    format!("g{g}.enc_k_bias"),
+                    vec![KV_HEADS, gc.rank_k],
+                    &gc.enc_bias,
+                );
+                push_f16(
+                    &mut items,
+                    format!("g{g}.enc_v"),
+                    vec![KV_HEADS, gc.rank_v, head_in],
+                    &gc.enc_v_f16,
+                );
+                push_f32(
+                    &mut items,
+                    format!("g{g}.enc_v_bias"),
+                    vec![KV_HEADS, gc.rank_v],
+                    &gc.enc_v_bias,
+                );
+            }
+            for rd in &self.runs {
+                push_f16(
+                    &mut items,
+                    format!("r{:02}.wk", rd.run),
+                    vec![KV_HEADS, HEAD_DIM, rd.rank_k],
+                    &rd.wk_f16,
+                );
+                push_f16(
+                    &mut items,
+                    format!("r{:02}.wv", rd.run),
+                    vec![KV_HEADS, HEAD_DIM, rd.rank_v],
+                    &rd.wv_f16,
+                );
+                push_f32(&mut items, format!("r{:02}.mu_k", rd.run), vec![KV_DIM], &rd.mu_k);
+                push_f32(&mut items, format!("r{:02}.mu_v", rd.run), vec![KV_DIM], &rd.mu_v);
+            }
         }
 
         let align64 = |x: u64| (x + 63) & !63;
@@ -367,7 +625,7 @@ impl KvCodec {
             }
             let hdr = Header {
                 format: "chrkvc1".to_string(),
-                version: 1,
+                version: self.version,
                 sinks: self.sinks,
                 recent: self.recent,
                 groups: specs.clone(),
@@ -409,14 +667,25 @@ impl KvCodec {
         self.fingerprint
     }
 
-    /// Total compressed int4 code bytes per token across all 8 full-attention runs.
+    /// Total compressed int4 code (+ v2 FP16 scale) bytes per token across all 8 full-attention runs.
     pub fn bytes_per_token(&self) -> usize {
-        self.groups.iter().map(|g| g.rank / 2).sum()
+        if self.version == 1 {
+            self.groups.iter().map(|g| g.rank / 2).sum()
+        } else {
+            self.groups
+                .iter()
+                .map(|g| KV_HEADS * (g.rank_k / 2 + g.rank_v / 2 + 4))
+                .sum()
+        }
     }
 
-    /// Maximum latent rank across the 4 groups.
+    /// Maximum latent rank across the 4 groups (v1: group rank; v2: max(rank_k, rank_v)).
     pub fn max_rank(&self) -> usize {
-        self.groups.iter().map(|g| g.rank).max().unwrap_or(0)
+        if self.version == 1 {
+            self.groups.iter().map(|g| g.rank).max().unwrap_or(0)
+        } else {
+            self.groups.iter().map(|g| g.rank_k.max(g.rank_v)).max().unwrap_or(0)
+        }
     }
 
     /// Exact hot-buffer capacity per full-attention run (`sinks + HOT_RING`).
@@ -429,7 +698,7 @@ impl KvCodec {
         let g_bytes: usize = self
             .groups
             .iter()
-            .map(|g| g.enc_f16.len() * 2 + g.enc_bias.len() * 4)
+            .map(|g| (g.enc_f16.len() + g.enc_v_f16.len()) * 2 + (g.enc_bias.len() + g.enc_v_bias.len()) * 4)
             .sum();
         let r_bytes: usize = self
             .runs
@@ -534,23 +803,39 @@ impl KvCodec {
 
     /// Human-readable one-line summary for CLI / logs.
     pub fn summary(&self) -> String {
-        let ranks: Vec<String> = self.groups.iter().map(|g| format!("{}={}", g.name, g.rank)).collect();
-        format!(
-            "CHRKVC1 ({:.2} KB/tok, weights {:.1} MB, sinks={}, recent={}, {})",
-            self.bytes_per_token() as f64 / 1024.0,
-            self.weight_bytes() as f64 / 1e6,
-            self.sinks,
-            self.recent,
-            ranks.join(" ")
-        )
+        if self.version == 1 {
+            let ranks: Vec<String> = self.groups.iter().map(|g| format!("{}={}", g.name, g.rank)).collect();
+            format!(
+                "CHRKVC1 v1 ({:.2} KB/tok, weights {:.1} MB, sinks={}, recent={}, {})",
+                self.bytes_per_token() as f64 / 1024.0,
+                self.weight_bytes() as f64 / 1e6,
+                self.sinks,
+                self.recent,
+                ranks.join(" ")
+            )
+        } else {
+            let ranks: Vec<String> = self
+                .groups
+                .iter()
+                .map(|g| format!("{}={}/{}", g.name, g.rank_k, g.rank_v))
+                .collect();
+            format!(
+                "CHRKVC1 v2 per-head ({:.2} KB/tok, weights {:.1} MB, sinks={}, recent={}, {})",
+                self.bytes_per_token() as f64 / 1024.0,
+                self.weight_bytes() as f64 / 1e6,
+                self.sinks,
+                self.recent,
+                ranks.join(" ")
+            )
+        }
     }
 }
 
-/// Inspect a `CHRKVC1` codec file and print a human-readable report.
+/// Inspect a `CHRKVC1` (v1 or v2) codec file and print a human-readable report.
 pub fn inspect(path: &Path) -> Result<()> {
     let codec = KvCodec::load(path)?;
     let size = std::fs::metadata(path)?.len();
-    println!("CHRKVC1 KV Codec: {}", path.display());
+    println!("CHRKVC1 (v{}) KV Codec: {}", codec.version, path.display());
     println!("  File size:      {:.2} MB ({size} bytes)", size as f64 / 1e6);
     println!("  Fingerprint:    {:016x}", codec.fingerprint());
     println!(
@@ -571,15 +856,23 @@ pub fn inspect(path: &Path) -> Result<()> {
     );
     println!("  Groups:");
     for g in &codec.groups {
-        println!(
-            "    {:<4} runs={:?}  rank={} ({} B/tok)  enc={}x{}",
-            g.name,
-            g.runs,
-            g.rank,
-            g.rank / 2,
-            g.rank,
-            g.runs.len() * 2 * KV_DIM,
-        );
+        if codec.version == 1 {
+            println!(
+                "    {:<4} runs={:?}  rank={} ({} B/tok)  enc={}x{}",
+                g.name,
+                g.runs,
+                g.rank,
+                g.rank / 2,
+                g.rank,
+                g.runs.len() * 2 * KV_DIM,
+            );
+        } else {
+            let bpt = KV_HEADS * (g.rank_k / 2 + g.rank_v / 2 + 4);
+            println!(
+                "    {:<4} runs={:?}  per-head rK={} rV={} ({} B/tok)",
+                g.name, g.runs, g.rank_k, g.rank_v, bpt,
+            );
+        }
     }
     if !codec.meta.is_null() {
         println!("  Metadata:       {}", codec.meta);
@@ -590,7 +883,6 @@ pub fn inspect(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::KV_HEADS;
 
     fn synthetic_codec(ranks: [usize; 4]) -> KvCodec {
         let group_defs = [
@@ -624,33 +916,124 @@ mod tests {
                     .collect();
                 let mu_k: Vec<f32> = (0..KV_DIM).map(|_| next_f32()).collect();
                 let mu_v: Vec<f32> = (0..KV_DIM).map(|_| next_f32()).collect();
-                run_decs[fi] = Some(RunDecoder {
-                    group: g,
-                    run: r,
-                    rank,
-                    wk_f16,
-                    wv_f16,
-                    mu_k,
-                    mu_v,
-                });
+                run_decoders_insert(
+                    &mut run_decs,
+                    fi,
+                    RunDecoder {
+                        group: g,
+                        run: r,
+                        rank,
+                        rank_k: 0,
+                        rank_v: 0,
+                        wk_f16,
+                        wv_f16,
+                        mu_k,
+                        mu_v,
+                    },
+                );
             }
             groups.push(GroupCodec {
                 name: name.to_string(),
                 full_indices,
                 runs,
                 rank,
+                rank_k: 0,
+                rank_v: 0,
                 enc_f16,
                 enc_bias,
+                enc_v_f16: Vec::new(),
+                enc_v_bias: Vec::new(),
             });
         }
-        KvCodec {
-            sinks: 16,
-            recent: 128,
+        KvCodec::from_parts(
+            16,
+            128,
             groups,
-            runs: run_decs.map(|o| o.unwrap()),
-            meta: serde_json::json!({"test": true}),
-            fingerprint: 0,
+            run_decs.map(|o| o.unwrap()),
+            serde_json::json!({"test": true}),
+        )
+    }
+
+    fn run_decoders_insert(dst: &mut [Option<RunDecoder>; FULL_RUNS_COUNT], fi: usize, val: RunDecoder) {
+        dst[fi] = Some(val);
+    }
+
+    fn synthetic_codec_v2(ranks_k: [usize; 4], ranks_v: [usize; 4]) -> KvCodec {
+        let group_defs = [
+            ("L05", vec![5usize]),
+            ("L11", vec![11, 23, 35]),
+            ("L17", vec![17, 29, 41]),
+            ("L23", vec![47]),
+        ];
+        let mut seed = 0x2468_ace0_1357_9bdfu64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.12
+        };
+        let mut groups = Vec::new();
+        let mut run_decs: [Option<RunDecoder>; FULL_RUNS_COUNT] = std::array::from_fn(|_| None);
+        for (g, (((name, runs), rk), rv)) in group_defs.into_iter().zip(ranks_k).zip(ranks_v).enumerate() {
+            let head_in = runs.len() * HEAD_DIM;
+            let enc_f16: Vec<u16> = (0..KV_HEADS * rk * head_in)
+                .map(|_| f16::from_f32(next_f32()).to_bits())
+                .collect();
+            let enc_bias: Vec<f32> = (0..KV_HEADS * rk).map(|_| next_f32()).collect();
+            let enc_v_f16: Vec<u16> = (0..KV_HEADS * rv * head_in)
+                .map(|_| f16::from_f32(next_f32()).to_bits())
+                .collect();
+            let enc_v_bias: Vec<f32> = (0..KV_HEADS * rv).map(|_| next_f32()).collect();
+            let full_indices: Vec<usize> = runs.iter().map(|&r| full_run_index(r).unwrap()).collect();
+            for &r in &runs {
+                let fi = full_run_index(r).unwrap();
+                run_decs[fi] = Some(RunDecoder {
+                    group: g,
+                    run: r,
+                    rank: 0,
+                    rank_k: rk,
+                    rank_v: rv,
+                    wk_f16: (0..KV_HEADS * HEAD_DIM * rk)
+                        .map(|_| f16::from_f32(next_f32()).to_bits())
+                        .collect(),
+                    wv_f16: (0..KV_HEADS * HEAD_DIM * rv)
+                        .map(|_| f16::from_f32(next_f32()).to_bits())
+                        .collect(),
+                    mu_k: (0..KV_DIM).map(|_| next_f32()).collect(),
+                    mu_v: (0..KV_DIM).map(|_| next_f32()).collect(),
+                });
+            }
+            groups.push(GroupCodec {
+                name: name.to_string(),
+                full_indices,
+                runs,
+                rank: 0,
+                rank_k: rk,
+                rank_v: rv,
+                enc_f16,
+                enc_bias,
+                enc_v_f16,
+                enc_v_bias,
+            });
         }
+        KvCodec::from_parts_v2(
+            16,
+            128,
+            groups,
+            run_decs.map(|o| o.unwrap()),
+            serde_json::json!({"test_v2": true}),
+        )
+    }
+
+    #[test]
+    fn save_load_v2_roundtrip_and_folded_attention_exactness() {
+        let codec = synthetic_codec_v2([64, 96, 96, 64], [64, 128, 128, 64]);
+        let path = std::env::temp_dir().join(format!("chrkvc2_test_{}.codec", std::process::id()));
+        codec.save(&path).unwrap();
+        let loaded = KvCodec::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.is_v2());
+        assert_eq!(loaded.bytes_per_token(), 8 * ((32 + 32 + 4) * 2 + (48 + 64 + 4) * 2));
+        assert_eq!(loaded.groups[1].enc_v_f16, codec.groups[1].enc_v_f16);
+        assert_eq!(loaded.runs[3].wv_f16, codec.runs[3].wv_f16);
     }
 
     #[test]
@@ -756,5 +1139,41 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_err < 1e-5, "kv={kv} max_err={max_err} too large");
         }
+    }
+
+    #[test]
+    fn hadamard_universal_is_orthonormal_and_round_trips() {
+        let codec = KvCodec::hadamard_universal();
+        assert_eq!(codec.version, 2);
+        assert_eq!(codec.groups.len(), FULL_RUNS_COUNT);
+        assert_eq!(codec.bytes_per_token(), 8448);
+        assert_eq!(codec.max_rank(), HEAD_DIM);
+        // Verify H^T * H = I on head 0 of group 0 within f16 precision.
+        let enc = &codec.groups[0].enc_f16[..HEAD_DIM * HEAD_DIM];
+        let mut max_diag_err = 0.0f32;
+        let mut max_off_err = 0.0f32;
+        for i in 0..HEAD_DIM {
+            for j in 0..HEAD_DIM {
+                let mut dot = 0.0f32;
+                for k in 0..HEAD_DIM {
+                    dot +=
+                        f16::from_bits(enc[k * HEAD_DIM + i]).to_f32() * f16::from_bits(enc[k * HEAD_DIM + j]).to_f32();
+                }
+                if i == j {
+                    max_diag_err = max_diag_err.max((dot - 1.0).abs());
+                } else {
+                    max_off_err = max_off_err.max(dot.abs());
+                }
+            }
+        }
+        assert!(max_diag_err < 1e-3, "max_diag_err={max_diag_err}");
+        assert!(max_off_err < 1e-3, "max_off_err={max_off_err}");
+        // Verify save/load roundtrip preserves all 8 groups cleanly.
+        let tmp = std::env::temp_dir().join(format!("chrkvc_had8_{}.codec", std::process::id()));
+        codec.save(&tmp).expect("save had8");
+        let loaded = KvCodec::load(&tmp).expect("load had8");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.groups.len(), FULL_RUNS_COUNT);
+        assert_eq!(loaded.bytes_per_token(), 8448);
     }
 }

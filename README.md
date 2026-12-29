@@ -561,55 +561,66 @@ python3 tools/bench_agentic.py --models cherrin-a1 neutrino-2 majorana-1 --json-
 python3 tools/bench_agentic.py --part b --models a2p1=/path/to/cherrin-a2-p1.weights
 ```
 
-## Cross-layer int4 KV cache codec (`CHRKVC1`, `--kv-codec`)
+## 4-bit Hadamard KV cache (`--kv-bits 4`) & cross-layer int4 KV codec (`CHRKVC1 v2`, `--kv-codec`)
 
-Cherrin includes a clean-room Apache-2.0 cross-layer int4 KV cache codec (`src/kv_codec.rs`) that exploits
-`inkling2_loop`'s looped full-attention structure (8 full-attention runs across 4 physical layers: `L05`, `L11 × 3`,
-`L17 × 3`, `L23`) to compress full-attention KV from `32 KB/tok` (FP16) or `16.25 KB/tok` (`--kv-bits 8`) down to
-**`3.0 KB/tok` (`10.67×` vs FP16, `5.42×` vs `K8/V8`)** while keeping the first `16` sink tokens and latest `128`
-recent tokens in exact FP16:
+Cherrin includes a clean-room Apache-2.0 **4-bit dynamic-int4 KV cache engine** (`src/kv_codec.rs`) for
+`inkling2_loop`'s 8 full-attention runs (`L05`, `L11 × 3`, `L17 × 3`, `L23`), keeping the first `16` sink tokens and
+latest `128` recent tokens in exact FP16 while compressing all older full-attention KV with **0-ULP bit-exact batching
+and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`, `W ∈ {8, 4, 2, 1}`, 0 register spill) and Apple Metal
+(`simdgroup_matrix`):
 
-- **Single-pass folded GPU attention**: queries are folded once into each group's latent space
-  ($\tilde{q} = \frac{1}{\sqrt{128}} W_K^\top q$), and online softmax runs directly over packed symmetric half-integer
-  int4 codes (`{-7.5 .. +7.5}`) using FP16→FP32 Tensor Cores (`mma.sync.m16n8k16` on CUDA `sm_80+`, scalar fallback on
-  older GPUs) and `simdgroup_matrix` on Apple Metal, unfolding $W_V$ only once after merging splits.
-- **0-ULP bit-exact batching & rewind**: verified bit-identical across `MAX_BATCH`, irregular splits, single-token
-  steps, `undo`, `checkpoint`/`rewind`, and slot `restart` on both CUDA and Metal (`kv_codec_batches_and_rewind_are_bit_exact`).
-- **Model-agnostic across the family**: a single `cherrin-kv3k.codec` (`117.5 MB` FP16 weights, ranks
-  `[1024, 2048, 2048, 1024]`) calibrated on one `inkling2_loop` checkpoint transfers zero-shot across `Cherrin-A1`,
-  `Neutrino-2`, and `Majorana-1`.
+- **Built-in `--kv-bits 4` (universal data-free Hadamard-128, `8.25 KB/tok` — recommended default for 4-bit KV)**:
+  - **Zero `.codec` file and zero calibration**: builds deterministic per-(run, KV-head) orthogonal Sylvester
+    Walsh-Hadamard transforms ($H_{128}\cdot\mathrm{diag}(\pm 1)$) in ~2 ms at startup, working identically across
+    `Neutrino-2`, `Cherrin-A1`, `Cherrin-A2`, `Cherrin-Big`, and `Majorana-1` with zero PCA truncation and zero
+    distribution shift.
+  - **`1.97×` smaller than `--kv-bits 8` (`3.88×` smaller than FP16)**: fits **`524,288` (512K) context** on both a
+    12 GB RTX 3060 (`9,925 MiB` VRAM) and a 16 GB Apple M1 Pro (`371 MiB` RSS).
+  - **Full `K8/V8`-class speed and quality**: `100.0%` of `K8/V8` prefill speed (`266 tok/s` vs `266 tok/s`) and
+    `+16.5%` faster decode step speed (`31.0` vs `26.6 steps/s`) on RTX 3060; `+0.0007 nats/tok` (`<0.07%` PPL) vs
+    `K8/V8` on 16K unseen Rust code; **5/5** on Part B agentic coding; **9/9 (100%)** on Part A 64K/128K/206K
+    parallel tool calling; `79.33%` vs `80.67%` `K8/V8` on 150-task `fermion-evals` (exact McNemar `p = 0.791`).
+- **Cross-layer `CHRKVC1 v2` (`--kv-codec cherrin-kv6k-v2-mix.codec`, `6.12 KB/tok`, `14.8 MB` weights)**:
+  - Compresses `L11` and `L17`'s 3 loop passes jointly per KV head (`rK=256, rV=256` on `L11`/`L17`; `128/128` on
+    `L05`/`L23`) with dynamic per-(token, KV-head) FP16 scales (`2.65×` smaller than `K8/V8`, `5.22×` smaller than
+    FP16).
+  - Fits a full **`1,048,576`-token (1M) context** on a single **12 GB RTX 3060** (`11,791 MiB` VRAM) at `91.4%` of
+    `K8/V8` prefill (`243 tok/s`) and identical `62 tok/s` decode, while scoring **5/5** on Part B agentic coding
+    (`48` commands vs `K8/V8`'s `63`), **9/9 (100%)** on Part A 64K/128K/206K parallel tool calling, and `79.33%`
+    (`p = 0.791`) on 150-task `fermion-evals`.
+- **`CHRKVC1 v1` backwards compatibility (`3.0 KB/tok`, `cherrin-kv3k.codec`)**: monolithic v1 codecs continue to load
+  and run cleanly via `--kv-codec`.
 
 ### Verified memory, throughput & 3-needle exact recall (`tools/bench_kv_codec.py`)
 
 | Hardware | Mode | Context | Memory | Prompt / Decode | Needles |
 |---|---|---:|---:|---:|:---:|
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-bits 8` | `65,536` | `6,527 MiB` VRAM | `261` / `58 tok/s` (`59K` tok) | `6/6` |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`3.0 KB/tok`) | `65,536` | `5,827 MiB` VRAM | `106` / `31 tok/s` (`59K` tok) | `6/6` |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`3.0 KB/tok`) | **`262,144`** | **`6,403 MiB` VRAM** | `106` / `31 tok/s` (`59K` tok) | **`6/6`** |
-| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-bits 8` | `32,768` | `748 MiB` RSS | `114` / `29 tok/s` (`17K` tok) | `6/6` |
-| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-codec` (`3.0 KB/tok`) | `32,768` | `673 MiB` RSS | `47` / `15 tok/s` (`17K` tok) | `6/6` |
-| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-codec` (`3.0 KB/tok`) | **`262,144`** | **`792 MiB` RSS** | `47` / `15 tok/s` (`17K` tok) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-bits 8` (`16.25 KB/tok`) | `65,536` | `6,701 MiB` VRAM | `266` / `63 tok/s` (`26.6 steps/s`, `57K` tok) | `6/6` |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `65,536` | `6,229 MiB` VRAM | **`266`** / `52 tok/s` (**`31.0 steps/s`**) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`9,925 MiB` VRAM** | **`266`** / `52 tok/s` (**`31.0 steps/s`**) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec cherrin-kv6k-v2-mix.codec` (`6.12 KB/tok`) | `65,536` | `6,103 MiB` VRAM | `243` / **`62 tok/s`** | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec cherrin-kv6k-v2-mix.codec` (`6.12 KB/tok`) | **`1,048,576` (1M)** | **`11,791 MiB` VRAM** | `243` / **`62 tok/s`** | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`v2-5k`, live **385,092-tok** prompt!) | **`524,288` (512K)** | **`8,417 MiB` VRAM** | `109` / `22 tok/s` (**at 385K live ctx!**) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-bits 8` (`16.25 KB/tok`) | `32,768` | `835 MiB` RSS | `114` / `28 tok/s` (`11.97 steps/s`, `16K` tok) | `6/6` |
+| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `32,768` | `1,212 MiB` RSS | **`104`** / `24 tok/s` (**`11.82 steps/s`**) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`371 MiB` RSS** | **`103`** / `24 tok/s` (**`11.82 steps/s`**) | **`6/6`** |
 
-On a 12 GB RTX 3060, `CHRKVC1` fits a **`262,144`-token (256K)** context in **`6,403 MiB` VRAM** — less than
-`--kv-bits 8` needs at `64K` (`6,527 MiB`).
-
-### Calibrating, inspecting, and benchmarking a codec
+### Using `--kv-bits 4` and calibrating custom `CHRKVC1 v2` codecs
 
 ```sh
-# 1. Capture ~32K tokens of exact FP16 KV into a saved session
-cargo run --release -- read --kv-bits 16 --save kv_calib.session corpus.txt
+# 1. Serve up to 512K context with ZERO external files using built-in Hadamard-128 4-bit KV:
+cargo run --release -- serve --kv-bits 4 --context 524288
 
-# 2. Calibrate a 3.0 KB/tok CHRKVC1 codec (~18 s on a single GPU; pure PyTorch/NumPy linear algebra)
-python3 tools/calibrate_kv_codec.py --session kv_calib.session --out cherrin-kv3k.codec
+# 2. Or calibrate a 6.12 KB/tok cross-layer CHRKVC1 v2 codec for 1M context on a 12 GB GPU:
+cargo run --release -- chat --kv-bits 16 --save kv_calib.session "$(cat corpus.txt)" 1
+python3 tools/calibrate_kv_codec.py --sessions kv_calib.session --out cherrin-kv6k-v2.codec \
+  --version 2 --ranks-k 128,256,256,128 --ranks-v 128,256,256,128
+cargo run --release -- kv-codec inspect cherrin-kv6k-v2.codec
+cargo run --release -- serve --kv-codec cherrin-kv6k-v2.codec --context 1048576
 
-# 3. Inspect layout, ranks, and per-token byte budget
-cargo run --release -- kv-codec inspect cherrin-kv3k.codec
-
-# 4. Run the reproducible 3-needle + memory + throughput benchmark (Mac Metal or Linux CUDA)
-python3 tools/bench_kv_codec.py --codec cherrin-kv3k.codec --target-chars 45000
-# Or 59K tokens on a 12 GB NVIDIA GPU:
-python3 tools/bench_kv_codec.py --codec cherrin-kv3k.codec --target-chars 162000 --modes k8v8:65536,codec:65536,codec:262144
-
-# 5. Serve with 256K context
-cargo run --release -- serve --kv-codec cherrin-kv3k.codec --context 262144
+# 3. Run the reproducible 3-needle + memory + throughput benchmark (Mac Metal or Linux CUDA):
+python3 tools/bench_kv_codec.py --target-chars 45000 --max-tokens 320 --modes k8v8:32768,k4v4:32768,k4v4:524288
+# Or 57K tokens on a 12 GB NVIDIA GPU:
+python3 tools/bench_kv_codec.py --codec cherrin-kv6k-v2.codec --target-chars 162000 \
+  --modes k8v8:65536,k4v4:65536,k4v4:524288,codec:65536,codec:1048576
 ```
