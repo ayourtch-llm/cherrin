@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::{
     chat::{Codec, Content, Conversation, Event, MALFORMED, Message, Part, Reply, Tool},
     server::{
-        Out, SamplingDefaults, TEMPERATURE, TOP_P, Whole,
+        Out, SamplingDefaults, TOP_P, Whole,
         worker::{Job, Sampling, Session, Step, Worker},
     },
 };
@@ -358,6 +358,10 @@ pub struct Local<'a, S: Session> {
     pub context: usize,
     /// Sampling penalties applied to each reply.
     pub sampling_defaults: SamplingDefaults,
+    /// Sampling temperature (0.0 = greedy; default 0.6).
+    pub temperature: f32,
+    /// Optional fixed RNG seed (uses wall-clock time when `None`).
+    pub seed: Option<u64>,
 }
 
 impl<S: Session> Model for Local<'_, S> {
@@ -370,12 +374,15 @@ impl<S: Session> Model for Local<'_, S> {
         );
         let reply = self.codec.reply(&prompt)?;
         let (steps, received) = channel();
-        let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+        let seed = match self.seed {
+            Some(s) => s,
+            None => SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64,
+        };
         let job = Job {
             prompt,
             limit: usize::MAX,
             sampling: Sampling {
-                temperature: TEMPERATURE as f32,
+                temperature: self.temperature,
                 top_p: TOP_P as f32,
                 presence_penalty: self.sampling_defaults.presence_penalty,
                 frequency_penalty: self.sampling_defaults.frequency_penalty,
@@ -396,21 +403,31 @@ impl<S: Session> Model for Local<'_, S> {
 /// Print the tokens of a reply. Returns whether it's complete.
 fn read(mut reply: Reply, received: &Receiver<Step>, length: usize, printer: &mut Printer) -> Result<bool> {
     let mut told = false;
+    let mut cached_tok = 0usize;
+    let mut gen_tok = 0usize;
     let complete = loop {
         match received.recv().context("the model has stopped")? {
             Step::Reading { cached } if !told => {
                 told = true;
+                cached_tok = cached;
                 if length - cached >= SLOW {
                     eprintln!("[reading {} tokens]", length - cached);
                 }
             }
             Step::Reading { .. } => {}
-            Step::Token(token) => printer.add(reply.push(token)?)?,
+            Step::Token(token) => {
+                gen_tok += 1;
+                printer.add(reply.push(token)?)?;
+            }
             Step::Done { complete } => break complete,
             Step::Failed(message) => bail!(message),
         }
     };
     printer.add(reply.cut()?)?;
+    eprintln!(
+        "[turn: prompt={length} ({cached_tok} cached, {} new), generated={gen_tok}]",
+        length.saturating_sub(cached_tok)
+    );
     Ok(complete)
 }
 

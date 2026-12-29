@@ -753,6 +753,14 @@ struct AgentArgs {
     )]
     frequency_penalty: f32,
 
+    /// Sampling temperature for local agent turns (0.0 = greedy; default 0.6).
+    #[arg(long, default_value_t = 0.6, value_name = "TEMP")]
+    temperature: f32,
+
+    /// Optional fixed RNG seed for reproducible local agent sampling.
+    #[arg(long, value_name = "SEED")]
+    seed: Option<u64>,
+
     /// Disable thinking-loop detection and wrap-up (local model only).
     #[arg(long)]
     no_loop_guard: bool,
@@ -1806,10 +1814,14 @@ fn agent(model: Result<Setup, Remote>, args: &AgentArgs) -> Result<()> {
     };
     let run_agent = |gpu: &GpuModel| -> Result<()> {
         let draft = if setup.draft.is_some() { "on" } else { "off" };
-        eprintln!(
-            "[using {model_name} on {}, context {context}, {} KV, draft {draft}]",
-            gpu.gpu_name(),
+        let kv_label = if setup.kv_codec.is_some() {
+            "4"
+        } else {
             gpu.kv_format.label()
+        };
+        eprintln!(
+            "[using {model_name} on {}, context {context}, {kv_label} KV, draft {draft}]",
+            gpu.gpu_name(),
         );
         let state = GpuState {
             gpu,
@@ -1829,6 +1841,8 @@ fn agent(model: Result<Setup, Remote>, args: &AgentArgs) -> Result<()> {
             codec: &codec,
             context: longest,
             sampling_defaults,
+            temperature: args.temperature,
+            seed: args.seed,
         };
         cherrin::agent::run(&mut Terminal { model, stay: true }, &args.task, &options)
     };

@@ -2240,6 +2240,7 @@ def run_agent_task(
     max_steps_override: int | None = None,
     timeout_s: int = 600,
     kv_codec: str | None = None,
+    agent_temperature: float = 0.0,
 ):
     steps_cap = max_steps_override if max_steps_override is not None else task.max_steps
     print(f"\n--- [{label}] Task `{task.name}` ({task.summary}) [sandbox={sandbox}, steps={steps_cap}] ---", flush=True)
@@ -2264,7 +2265,8 @@ def run_agent_task(
         raw_cmd = [
             binary, "--no-auto", "--model", weights, "--tokenizer", tokenizer, "--draft", draft,
             *kv_flags, "agent", "--dir", str(work), "--context", "65536",
-            "--effort", "medium", "--steps", str(steps_cap), "--timeout", "90",
+            "--effort", "medium", "--temperature", str(agent_temperature), "--seed", "0",
+            "--steps", str(steps_cap), "--timeout", "90",
             task.prompt(),
         ]
         ro_inputs = [binary, tokenizer, weights]
@@ -2301,9 +2303,23 @@ def run_agent_task(
             ["git", "diff", "--stat"], cwd=str(work), text=True, capture_output=True
         ).stdout.strip()
         passed, detail = task.grade(work, meta, env)
+        turns = 0
+        new_prompt_tok = 0
+        gen_tok = 0
+        peak_ctx = 0
+        for m in re.finditer(
+            r"\[turn: prompt=(\d+) \((\d+) cached, (\d+) new\), generated=(\d+)\]",
+            combined_out,
+        ):
+            turns += 1
+            peak_ctx = max(peak_ctx, int(m.group(1)))
+            new_prompt_tok += int(m.group(3))
+            gen_tok += int(m.group(4))
+        total_tok = new_prompt_tok + gen_tok
         print(
             f"  [{label} {task.name}] passed={passed} ({detail}) sandbox={sb_mode} "
-            f"cmds={len(cmds)} time={elapsed}s exit={exit_code}",
+            f"cmds={len(cmds)} turns={turns} tok={total_tok} (in={new_prompt_tok} out={gen_tok} peak={peak_ctx}) "
+            f"time={elapsed}s exit={exit_code}",
             flush=True,
         )
         if diff_stat:
@@ -2316,6 +2332,11 @@ def run_agent_task(
             "detail": detail,
             "sandbox": sb_mode,
             "commands": cmds,
+            "turns": turns,
+            "new_prompt_tokens": new_prompt_tok,
+            "generated_tokens": gen_tok,
+            "total_tokens": total_tok,
+            "peak_context": peak_ctx,
             "diff_stat": diff_stat,
             "elapsed_s": elapsed,
             "exit": exit_code,
@@ -2410,7 +2431,7 @@ def print_markdown_summary(summary: dict, task_names: list[str], ran_a: bool, ra
     if ran_a:
         headers += ["64K Tools", "128K Tools", "206K Tools"]
     if ran_b:
-        headers += [f"{t}" for t in task_names] + ["Agent Score"]
+        headers += [f"{t}" for t in task_names] + ["Agent Score", "Total Tok (Gen)", "Total Time"]
     print("| " + " | ".join(headers) + " |")
     print("|" + "|".join(["---"] * len(headers)) + "|")
     for label, res in summary.items():
@@ -2423,14 +2444,23 @@ def print_markdown_summary(summary: dict, task_names: list[str], ran_a: bool, ra
         if ran_b:
             by_task = {r["task"]: r for r in (res.get("agent_tasks") or [])}
             passed = 0
+            sum_tok = 0
+            sum_gen = 0
+            sum_time = 0.0
             for t in task_names:
                 r = by_task.get(t)
                 if r:
                     passed += int(r["passed"])
-                    row.append(f"{'PASS' if r['passed'] else 'FAIL'} ({r['elapsed_s']}s)")
+                    sum_tok += int(r.get("total_tokens", 0))
+                    sum_gen += int(r.get("generated_tokens", 0))
+                    sum_time += float(r["elapsed_s"])
+                    tok_s = f", {r['total_tokens']}t" if r.get("total_tokens") else ""
+                    row.append(f"{'PASS' if r['passed'] else 'FAIL'} ({r['elapsed_s']}s{tok_s})")
                 else:
                     row.append("-")
             row.append(f"**{passed}/{len(task_names)}**")
+            row.append(f"{sum_tok:,} ({sum_gen:,})")
+            row.append(f"{sum_time:.1f}s")
         print("| " + " | ".join(row) + " |")
 
 
@@ -2442,8 +2472,9 @@ def main():
     )
     ap.add_argument("--bin", default=default_binary(), help="Path to cherrin release binary")
     ap.add_argument("--tokenizer", default=default_tokenizer(), help="Path to tokenizer.json")
-    ap.add_argument("--kv-bits", type=int, default=8, choices=[8, 16], help="KV cache precision (default: 8)")
+    ap.add_argument("--kv-bits", type=int, default=8, choices=[4, 8, 16], help="KV cache precision (default: 8)")
     ap.add_argument("--kv-codec", default=None, help="Optional CHRKVC1 KV codec file (overrides --kv-bits)")
+    ap.add_argument("--agent-temperature", type=float, default=0.0, help="Part B agent temperature (default: 0.0 greedy)")
     ap.add_argument("--draft", default="off", help="Draft mode passed to --draft (default: off)")
     ap.add_argument("--port", type=int, default=18195, help="Local port for Part A cherrin serve")
     ap.add_argument("--part", choices=["both", "a", "b"], default="both", help="Which benchmark parts to run")
@@ -2504,6 +2535,7 @@ def main():
                 run_agent_task(
                     TASK_REGISTRY[t], label, path, args.bin, args.tokenizer, args.kv_bits, args.draft,
                     args.sandbox, args.max_steps, kv_codec=args.kv_codec,
+                    agent_temperature=args.agent_temperature,
                 )
                 for t in args.tasks
             ]

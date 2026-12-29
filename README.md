@@ -155,6 +155,7 @@ git, or with `--ask`, which asks before each command. Ctrl-C stops it, and the c
 | `--forget` | off | Forget the oldest part instead (local model), see [below](#conversations-longer-than-the-context). |
 | `--cache`, `--cache-size` | off, `10` GB | Reuse prompt prefixes on disk across runs (local model). |
 | `--effort` | `medium` | Thinking effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0.0` to `1.0`). |
+| `--temperature`, `--seed` | `0.6`, none | Local sampling temperature (`0` = greedy) and optional fixed RNG seed (also prints per-turn prompt/generated token counts). |
 | `--presence-penalty`, `--frequency-penalty` | `0`, `0` | Repetition penalties (`-2` to `2`), for both local and remote models. |
 | `--steps` | `50` | Most replies for a task |
 | `--timeout` | `120` | Seconds until a command is stopped |
@@ -592,13 +593,16 @@ and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`, `W ∈ {8, 4, 2, 1}`, 0 r
 - **`CHRKVC1 v1` backwards compatibility (`3.0 KB/tok`, `cherrin-kv3k.codec`)**: monolithic v1 codecs continue to load
   and run cleanly via `--kv-codec`.
 
-### Verified quality & agentic parity vs. `--kv-bits 8` (`cherrin-a1`, greedy `temperature=0`)
+### Verified quality & agentic parity vs. exact `FP16` (`cherrin-a1`, RTX 3060 12 GB, `--draft off`, greedy `temperature=0`)
 
-| Mode | Footprint | Max Ctx (12 GB 3060 / 16 GB M1) | Unseen 16K Code CE | Part A (64K/128K/206K Tools) | Part B (5 Agentic Coding) | 150-Task `fermion-evals` (vs `K8/V8`) |
+| Mode | Footprint | Max Ctx (12 GB 3060 / 16 GB M1) | Unseen 16K Code CE | 150-Task `fermion-evals` (vs `FP16`) | Part A (64K/128K/206K) | Part B (5 Agentic Tasks, Greedy: Pass / Total Tok / Wall) |
 |---|---:|---|---:|:---:|:---:|:---:|
-| `--kv-bits 8` (`K8/V8`) | `16.25 KB/tok` | `64K–96K` / `128K` | `0.5210` | OOM >64K | `5/5` (`63` cmds) | `80.67%` (baseline) |
-| **`--kv-bits 4` (built-in)** | **`8.25 KB/tok`** | **`512K` / `512K`** | **`0.5217` (`+0.0007`)** | **`9/9` (100%)** | **`5/5`** | **`79.33%` (`p = 0.791`)** |
-| **`cherrin-kv6k-v2.codec`** | **`6.12 KB/tok`** | **`1M` / `512K`** | **`0.5238` (`+0.0028`)** | **`9/9` (100%)** | **`5/5` (`48` cmds)** | **`79.33%` (`p = 0.791`)** |
+| `--kv-bits 16` (`FP16`) | `32.00 KB/tok` | `32K` / `64K` | `0.5206` | `80.67%` (reference) | OOM | `3/5` · `164,040t` · `1,681.4s` |
+| **`--kv-bits 8` (`K8/V8`)** | **`16.25 KB/tok`** | `64K–96K` / `128K` | **`0.5210` (`+0.0004`)** | **`80.67%` (`0 vs 0`, `p = 1.000`, `93–100%` exact)** | OOM >64K | `4/5` · `108,092t` · `930.6s` |
+| **`--kv-bits 4` (built-in)** | **`8.25 KB/tok`** | **`512K` / `512K`** | **`0.5217` (`+0.0011`)** | **`79.33%` (`6 vs 8`, `p = 0.791`)** | **`9/9` (100%)** | **`5/5` · `75,351t` · `809.9s`** |
+| **`cherrin-kv6k-v2.codec`** | **`6.12 KB/tok`** | **`1M` / `512K`** | **`0.5238` (`+0.0032`)** | **`79.33%` (`6 vs 8`, `p = 0.791`)** | **`9/9` (100%)** | **`5/5` · `142,138t` · `1,311.2s`** |
+
+*(On the 3 Part B tasks all four modes passed without hitting the 600s cap — `cherrin-bugfix`, `rust-mini-expr`, `py-dag-scheduler` — `--kv-bits 4` used `27,751` tok / `334.2s`, tying `--kv-bits 8` at `26,065` tok / `341.1s`, ahead of `FP16` at `35,829` tok / `481.0s`, while `cherrin-kv6k-v2.codec` used `49,008` tok / `537.3s`.)*
 
 ### Verified memory, throughput & 3-needle exact recall (`tools/bench_kv_codec.py`)
 
