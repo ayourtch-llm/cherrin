@@ -32,6 +32,9 @@ use crate::{
 const BATCH: usize = 128;
 /// Saving or loading a session isn't worth it for fewer tokens than this.
 const WORTH_SAVING: usize = 1024;
+/// Recent turn checkpoints kept alongside `shared` so folding a repeated tool-call loop
+/// (up to `LONGEST_CYCLE * (REPEATS - 1)` rounds) rewinds in memory instead of re-reading from `shared`.
+const RECENT_TURNS: usize = crate::chat::LONGEST_CYCLE * (crate::chat::REPEATS - 1);
 
 /// A model's state, which grows as it reads.
 pub trait Session {
@@ -527,13 +530,37 @@ impl<S: Session> Worker<S> {
         }
         let logits = self.read(&prompt[at..end], end == prompt.len())?;
         if end == job.prompt.shared || end == turn {
-            // Snapshots are big, so only keep the shared start and the latest turn.
-            self.checkpoints.retain(|&(at, _)| at == job.prompt.shared);
-            self.checkpoints.push((end, self.session.checkpoint()));
+            // Drop checkpoints invalidated by forgetting, then keep `shared` plus a small ring of
+            // recent turn checkpoints so short rewinds (e.g. `chat::circles` eliding a tool loop)
+            // stay in memory instead of falling all the way back to `shared`.
+            self.checkpoints
+                .retain(|(_, checkpoint)| self.session.can_rewind(checkpoint));
+            if !self.checkpoints.iter().any(|&(at, _)| at == end) {
+                if end != job.prompt.shared {
+                    // Evict before taking the new checkpoint so GPU-backed copies reuse the freed budget.
+                    while self
+                        .checkpoints
+                        .iter()
+                        .filter(|&&(at, _)| at != job.prompt.shared)
+                        .count()
+                        >= RECENT_TURNS
+                    {
+                        if let Some(oldest) = self.checkpoints.iter().position(|&(at, _)| at != job.prompt.shared) {
+                            self.checkpoints.remove(oldest);
+                        }
+                    }
+                }
+                self.checkpoints.push((end, self.session.checkpoint()));
+            }
+            let idx = self
+                .checkpoints
+                .iter()
+                .rposition(|&(at, _)| at == end)
+                .expect("checkpoint at end was just ensured");
             if end == job.prompt.shared {
-                self.save(self.checkpoints.len() - 1, end, Kind::Shared);
+                self.save(idx, end, Kind::Shared);
             } else if self.asked == Some(end) {
-                self.save(self.checkpoints.len() - 1, end, Kind::Conversation);
+                self.save(idx, end, Kind::Conversation);
             }
         } else if self.asked == Some(end) {
             // Only for the other slot, so it isn't kept in memory.
@@ -1876,6 +1903,83 @@ pub(crate) mod tests {
             steps,
         });
         assert_eq!(run(&mut worker, &[&turn[..], &[8; 50]].concat(), 100).1, 900);
+    }
+
+    /// Folding a multi-round tool loop (up to `LONGEST_CYCLE * (REPEATS - 1)` rounds, including
+    /// a follow-up repeat after the first note) rewinds to the pre-loop turn checkpoint instead of `shared`.
+    #[test]
+    fn folded_tool_loop_rewinds_to_turn_checkpoint() {
+        let mut worker = Worker::new(Fake::default(), None);
+        let shared = 100;
+        let run_prompt = |worker: &mut Worker<Fake>, tokens: Vec<u32>, turn: usize, repeated: Option<usize>| {
+            let (steps, received) = channel();
+            worker.run(&Job {
+                prompt: Prompt {
+                    tokens,
+                    shared,
+                    turn,
+                    repeated,
+                    begun: 0,
+                    pictures: Vec::new(),
+                    wrap_up: Vec::new(),
+                },
+                limit: 5,
+                sampling: GREEDY,
+                steps,
+            });
+            let mut reply = Vec::new();
+            let mut known = 0;
+            for step in received {
+                match step {
+                    Step::Token(t) => reply.push(t),
+                    Step::Reading { cached } => known = cached,
+                    Step::Done { .. } => {}
+                    Step::Failed(e) => panic!("{e}"),
+                }
+            }
+            (reply, known)
+        };
+
+        // Grow a conversation well past `shared` so the checkpoint ring rolls over cleanly.
+        let mut base: Vec<u32> = (0..1000).collect();
+        for step in 0..3 {
+            base.extend(std::iter::repeat_n(2000 + step, 100));
+            let len = base.len();
+            run_prompt(&mut worker, base.clone(), len, None);
+            assert!(worker.checkpoints.len() <= 1 + RECENT_TURNS);
+        }
+        // End of copy #1 of a worst-case `LONGEST_CYCLE`-round tool loop (checkpoint at `base.len() - 1`).
+        let pre_loop_len = base.len();
+        let pre_loop_cp = pre_loop_len - 1;
+
+        // Copies #2 and #3 add `RECENT_TURNS - 1` more prompts before the folded prompt arrives.
+        let mut looped = base.clone();
+        for step in 0..(RECENT_TURNS - 1) {
+            looped.extend(std::iter::repeat_n(3000 + step as u32, 100));
+            let len = looped.len();
+            run_prompt(&mut worker, looped.clone(), len, None);
+            assert!(worker.checkpoints.len() <= 1 + RECENT_TURNS);
+        }
+
+        // Repeat #3: `chat::circles` elides copies #2 and #3 back to `base`, adding a `way_out` note.
+        let note3 = [&base[..], &[77; 30]].concat();
+        let (reply3, known3) = run_prompt(&mut worker, note3.clone(), pre_loop_len, Some(3));
+        assert_eq!(known3, pre_loop_cp, "should rewind to pre-loop turn, not shared");
+        assert_eq!(reply3, run(&mut Worker::new(Fake::default(), None), &note3, shared).0);
+
+        // Model repeats one more cycle before repeat #4 folds back to `base` again.
+        let extra = [&base[..], &[88; 100]].concat();
+        let extra_len = extra.len();
+        let (_, known_extra) = run_prompt(&mut worker, extra, extra_len, None);
+        assert_eq!(known_extra, pre_loop_len);
+
+        let note4 = [&base[..], &[78; 30]].concat();
+        let (reply4, known4) = run_prompt(&mut worker, note4.clone(), pre_loop_len, Some(4));
+        assert_eq!(
+            known4, pre_loop_len,
+            "repeat #4 must still hit the pre-loop turn checkpoint"
+        );
+        assert_eq!(reply4, run(&mut Worker::new(Fake::default(), None), &note4, shared).0);
     }
 
     #[test]

@@ -23,8 +23,8 @@ const IDENTITY: &str = "You are Neutrino-2, an AI assistant by Fermion Research.
 const WRAP_UP: &str = "\n\nI'm repeating myself, so I'll stop here. If I've found an answer that I've checked, I'll give it. If not, I'll say plainly and briefly that I haven't, and won't go on trying in the answer.";
 /// How often the same calls must give the same results to be taken for going round in circles, and the most rounds of
 /// calls that are taken for one repeated step.
-const REPEATS: usize = 3;
-const LONGEST_CYCLE: usize = 3;
+pub(crate) const REPEATS: usize = 3;
+pub(crate) const LONGEST_CYCLE: usize = 3;
 /// How a tool call that can't be used is shown.
 pub(crate) const MALFORMED: &str = "[malformed call of";
 /// The template's default, also called "medium".
