@@ -609,6 +609,11 @@ struct Pipelines {
     kv_codec_finish: Pipeline,
     kv_codec2_encode: Pipeline,
     kv_codec2_fold_q: Pipeline,
+    kv_codec2_attend_w16_r128: Pipeline,
+    kv_codec2_attend_w8_r128: Pipeline,
+    kv_codec2_attend_w4_r128: Pipeline,
+    kv_codec2_attend_w2_r128: Pipeline,
+    kv_codec2_attend_w1_r128: Pipeline,
     kv_codec2_attend_w8: Pipeline,
     kv_codec2_attend_w4: Pipeline,
     kv_codec2_attend_w2: Pipeline,
@@ -692,7 +697,7 @@ struct KvCodec2Encode {
     n_runs: u32,
     start_pos: u32,
     sinks: u32,
-    _pad: u32,
+    pos_stride: u32,
     cache_k: [u32; 3],
     cache_v: [u32; 3],
     code_v_off: u64,
@@ -726,7 +731,7 @@ struct KvCodec2Attend {
     b_mean: u32,
     scores: u32,
     sums: u32,
-    _pad: u32,
+    pos_stride: u32,
     code_v_off: u64,
     scale_k_off: u64,
     scale_v_off: u64,
@@ -1061,6 +1066,11 @@ impl<'a> GpuModel<'a> {
             kv_codec_finish: build("kv_codec_finish")?,
             kv_codec2_encode: build("kv_codec2_encode")?,
             kv_codec2_fold_q: build("kv_codec2_fold_q")?,
+            kv_codec2_attend_w16_r128: build("kv_codec2_attend_w16_r128")?,
+            kv_codec2_attend_w8_r128: build("kv_codec2_attend_w8_r128")?,
+            kv_codec2_attend_w4_r128: build("kv_codec2_attend_w4_r128")?,
+            kv_codec2_attend_w2_r128: build("kv_codec2_attend_w2_r128")?,
+            kv_codec2_attend_w1_r128: build("kv_codec2_attend_w1_r128")?,
             kv_codec2_attend_w8: build("kv_codec2_attend_w8")?,
             kv_codec2_attend_w4: build("kv_codec2_attend_w4")?,
             kv_codec2_attend_w2: build("kv_codec2_attend_w2")?,
@@ -2926,12 +2936,24 @@ impl<'a> GpuModel<'a> {
                     dispatch(encoder, &p.kv_codec2_fold_q, &fold, (KV_HEADS, chunk), THREADS);
                     barrier(encoder);
                     let mut tok_in_chunk = 0usize;
-                    for (w, pipe) in [
-                        (8usize, &p.kv_codec2_attend_w8),
-                        (4usize, &p.kv_codec2_attend_w4),
-                        (2usize, &p.kv_codec2_attend_w2),
-                        (1usize, &p.kv_codec2_attend_w1),
-                    ] {
+                    let r128 = rd.rank_k <= 128 && rd.rank_v <= 128;
+                    let widths: &[(usize, &Pipeline)] = if r128 {
+                        &[
+                            (16usize, &p.kv_codec2_attend_w16_r128),
+                            (8usize, &p.kv_codec2_attend_w8_r128),
+                            (4usize, &p.kv_codec2_attend_w4_r128),
+                            (2usize, &p.kv_codec2_attend_w2_r128),
+                            (1usize, &p.kv_codec2_attend_w1_r128),
+                        ]
+                    } else {
+                        &[
+                            (8usize, &p.kv_codec2_attend_w8),
+                            (4usize, &p.kv_codec2_attend_w4),
+                            (2usize, &p.kv_codec2_attend_w2),
+                            (1usize, &p.kv_codec2_attend_w1),
+                        ]
+                    };
+                    for &(w, pipe) in widths {
                         let count_w = (chunk - tok_in_chunk) / w;
                         if count_w > 0 {
                             let attend = KvCodec2Attend {
@@ -2948,7 +2970,7 @@ impl<'a> GpuModel<'a> {
                                 b_mean: kcs.b_mean_off,
                                 scores: kcs.scores_off,
                                 sums: kcs.sums_off,
-                                _pad: 0,
+                                pos_stride: session.context as u32,
                                 code_v_off,
                                 scale_k_off,
                                 scale_v_off,
@@ -3089,7 +3111,7 @@ impl<'a> GpuModel<'a> {
                     n_runs: gc.runs.len() as u32,
                     start_pos: start_pos as u32,
                     sinks: kc.sinks as u32,
-                    _pad: 0,
+                    pos_stride: session.context as u32,
                     cache_k,
                     cache_v,
                     code_v_off,

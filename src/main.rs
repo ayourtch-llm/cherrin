@@ -196,6 +196,10 @@ struct Cli {
     #[arg(long, global = true, env = "CHERRIN_KV_CODEC", value_name = "FILE")]
     kv_codec: Option<PathBuf>,
 
+    /// Override exact FP16 recent window for `--kv-bits 4` / `--kv-codec` (`128..=512`, default: codec header / 128).
+    #[arg(long, global = true, value_name = "TOKENS")]
+    kv_recent: Option<usize>,
+
     /// Speculative draft / MTP head weights, or `off` to disable.
     #[arg(long, alias = "mtp", global = true, env = "CHERRIN_DRAFT", value_name = "FILE|off")]
     draft: Option<OsString>,
@@ -828,6 +832,7 @@ fn main() -> Result<()> {
         ensure!(
             cli.kv_bits.is_none()
                 && cli.kv_codec.is_none()
+                && cli.kv_recent.is_none()
                 && cli.draft.is_none()
                 && cli.adapters.is_empty()
                 && cli.engrams.is_empty()
@@ -888,18 +893,23 @@ fn main() -> Result<()> {
             cli.kv_codec.is_none(),
             "cannot combine --kv-bits 4 with --kv-codec (choose either built-in 4-bit Hadamard or a custom .codec file)"
         );
-        Some((
-            PathBuf::from("built-in:hadamard-128"),
-            cherrin::kv_codec::KvCodec::hadamard_universal(),
-        ))
+        let mut codec = cherrin::kv_codec::KvCodec::hadamard_universal();
+        if let Some(recent) = cli.kv_recent {
+            codec = codec.with_recent(recent)?;
+        }
+        Some((PathBuf::from("built-in:hadamard-128"), codec))
+    } else if let Some(p) = cli.kv_codec.as_ref() {
+        let mut loaded = cherrin::kv_codec::KvCodec::load(p)?;
+        if let Some(recent) = cli.kv_recent {
+            loaded = loaded.with_recent(recent)?;
+        }
+        Some((p.clone(), loaded))
     } else {
-        cli.kv_codec
-            .as_ref()
-            .map(|p| {
-                let loaded = cherrin::kv_codec::KvCodec::load(p)?;
-                anyhow::Ok((p.clone(), loaded))
-            })
-            .transpose()?
+        ensure!(
+            cli.kv_recent.is_none(),
+            "--kv-recent only applies to --kv-bits 4 or --kv-codec"
+        );
+        None
     };
     if kv_codec.is_some() {
         ensure!(
@@ -3453,6 +3463,9 @@ mod tests {
         assert!(Cli::try_parse_from(["cherrin", "serve", "--frequency-penalty", "-2.5"]).is_err());
         let off = Cli::try_parse_from(["cherrin", "serve", "--no-loop-guard"]).unwrap();
         assert!(matches!(off.command, Some(Command::Serve(args)) if args.no_loop_guard));
+        let recent = Cli::try_parse_from(["cherrin", "serve", "--kv-bits", "4", "--kv-recent", "512"]).unwrap();
+        assert_eq!(recent.kv_bits, Some(KvChoice::Bits4));
+        assert_eq!(recent.kv_recent, Some(512));
     }
 
     #[test]

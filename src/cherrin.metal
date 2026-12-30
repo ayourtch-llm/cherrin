@@ -3508,7 +3508,7 @@ kernel void apply_engram(
 
 constant uint KVC_SPLITS = 16;
 constant uint KVC_U_TILE = 16;
-constant uint KVC_HOT_RING = 256;
+constant uint KVC_HOT_RING = 640;
 constant uint REL_DIM = 16;
 
 struct KvCodecEncode {
@@ -4102,7 +4102,7 @@ struct KvCodec2Encode {
     uint n_runs;
     uint start_pos;
     uint sinks;
-    uint _pad;
+    uint pos_stride;
     uint cache_k[3];
     uint cache_v[3];
     ulong code_v_off;
@@ -4163,11 +4163,12 @@ kernel void kv_codec2_encode(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint half_rk = p.rank_k >> 1;
+    const ulong head_u = ulong(kv) * ulong(p.pos_stride) + ulong(u);
     if (tid < half_rk) {
-        codes[(ulong(u) * KV_HEADS + kv) * ulong(half_rk) + tid] = q_sh[tid * 2u] | (q_sh[tid * 2u + 1u] << 4);
+        codes[head_u * ulong(half_rk) + tid] = q_sh[tid * 2u] | (q_sh[tid * 2u + 1u] << 4);
     }
     if (tid == 0u) {
-        ((device half *)(codes + p.scale_k_off))[ulong(u) * KV_HEADS + kv] = sk_h;
+        ((device half *)(codes + p.scale_k_off))[head_u] = sk_h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4193,11 +4194,11 @@ kernel void kv_codec2_encode(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint half_rv = p.rank_v >> 1;
     if (tid < half_rv) {
-        (codes + p.code_v_off)[(ulong(u) * KV_HEADS + kv) * ulong(half_rv) + tid] =
+        (codes + p.code_v_off)[head_u * ulong(half_rv) + tid] =
             q_sh[tid * 2u] | (q_sh[tid * 2u + 1u] << 4);
     }
     if (tid == 0u) {
-        ((device half *)(codes + p.scale_v_off))[ulong(u) * KV_HEADS + kv] = sv_h;
+        ((device half *)(codes + p.scale_v_off))[head_u] = sv_h;
     }
 }
 
@@ -4280,16 +4281,18 @@ struct KvCodec2Attend {
     uint b_mean;
     uint scores;
     uint sums;
-    uint _pad;
+    uint pos_stride;
     ulong code_v_off;
     ulong scale_k_off;
     ulong scale_v_off;
 };
 
 /// Fast per-KV-head attend_chunks-style simdgroup_matrix online softmax over 64-key blocks.
-/// WIDTH=8 (24 rows) for prefill and WIDTH=1 (3 rows) for decode/tail give 0-ULP bit-identical results.
+/// Head-major `[kv_head, pos, rank/2]` layout gives contiguous cache-line reads, aliased s_sh/p_sh
+/// fits WIDTH=16 (48 rows) in 32 KB threadgroup memory, and V_PER_SG=16 keeps all 8 SIMD groups
+/// active for rank_v<=128 (`--kv-bits 4`). All widths execute identical per-row math (0-ULP exact).
 /// Grid: (KV_HEADS * KVC_SPLITS, count_w), Threads: 256 (8 SIMD groups).
-template <uint WIDTH>
+template <uint WIDTH, uint MAX_RK, uint V_PER_SG>
 kernel void kv_codec2_attend_impl(
     device const float *act [[buffer(8)]],
     device const float *f [[buffer(10)]],
@@ -4304,31 +4307,38 @@ kernel void kv_codec2_attend_impl(
     constexpr uint ROWS = WIDTH * SHARED;
     constexpr uint ROW_BLOCKS = (ROWS + 7u) / 8u;
     constexpr uint MAX_ROWS = ROW_BLOCKS * 8u;
+    constexpr uint V_TILES = V_PER_SG >> 3;
+    constexpr uint UNP_STRIDE = (V_PER_SG > 16u) ? V_PER_SG : 16u;
+    constexpr uint P_STRIDE = KVC2_KEYS * 2u; // alias p_sh (half) inside s_sh (float) per row
 
-    threadgroup half q_sh[MAX_ROWS * 256u];
+    threadgroup half q_sh[MAX_ROWS * MAX_RK];
     threadgroup float s_sh[MAX_ROWS * KVC2_KEYS];
-    threadgroup half p_sh[MAX_ROWS * KVC2_KEYS];
     threadgroup float keeps[ROW_BLOCKS * 64u];
     threadgroup float betas[ROW_BLOCKS * 64u];
-    threadgroup half unp[GROUPS][256u];
+    threadgroup half unp[GROUPS][8u * UNP_STRIDE];
     threadgroup float b_sh[MAX_ROWS];
     threadgroup uint t_sh[MAX_ROWS];
     threadgroup uint comp_end_sh[MAX_ROWS];
     threadgroup float sk_sh[KVC2_KEYS];
     threadgroup float sv_sh[KVC2_KEYS];
+    threadgroup uint any_beta_sh;
+
+    threadgroup half *p_sh = (threadgroup half *)s_sh;
 
     const uint kv = grid.x / KVC_SPLITS;
     const uint split = grid.x % KVC_SPLITS;
     const uint tok0 = p.tok_in_chunk + grid.y * WIDTH;
     const uint half_rk = p.rank_k >> 1;
     const uint half_rv = p.rank_v >> 1;
-    device const uchar *code_v = codes + p.code_v_off;
-    device const half *scale_k = (device const half *)(codes + p.scale_k_off);
-    device const half *scale_v = (device const half *)(codes + p.scale_v_off);
+    const ulong head_pos_base = ulong(kv) * ulong(p.pos_stride);
+    device const uchar *code_k_head = codes + head_pos_base * ulong(half_rk);
+    device const uchar *code_v_head = codes + p.code_v_off + head_pos_base * ulong(half_rv);
+    device const half *scale_k_head = ((device const half *)(codes + p.scale_k_off)) + head_pos_base;
+    device const half *scale_v_head = ((device const half *)(codes + p.scale_v_off)) + head_pos_base;
 
-    for (uint i = tid; i < MAX_ROWS * 256u; i += THREADS) {
-        const uint r = i >> 8;
-        const uint c = i & 255u;
+    for (uint i = tid; i < MAX_ROWS * MAX_RK; i += THREADS) {
+        const uint r = i / MAX_RK;
+        const uint c = i % MAX_RK;
         half v = half(0.0f);
         if (r < ROWS && c < p.rank_k) {
             const uint tok = tok0 + r / SHARED;
@@ -4359,33 +4369,34 @@ kernel void kv_codec2_attend_impl(
 
     const uint max_comp_end = comp_end_sh[ROWS - 1u];
 
-    // Each SIMD group owns 3 rows during softmax (sg*3..+2), and 32 value dims during P@V (sg*32..+31).
-    float tops[SHARED], totals[SHARED];
-    for (uint r = 0u; r < SHARED; r++) tops[r] = -1e30f, totals[r] = 0.0f;
+    // Each SIMD group owns ROWS/8 rows during softmax (sg, sg+8, ...) so WIDTH=16 (48 rows = 6/SG) works cleanly.
+    constexpr uint ROWS_PER_SG = (ROWS + GROUPS - 1u) / GROUPS;
+    float tops[ROWS_PER_SG], totals[ROWS_PER_SG];
+    for (uint r = 0u; r < ROWS_PER_SG; r++) tops[r] = -1e30f, totals[r] = 0.0f;
 
-    simdgroup_float8x8 o_mat[ROW_BLOCKS][4];
+    simdgroup_float8x8 o_mat[ROW_BLOCKS][V_TILES];
     for (uint b = 0u; b < ROW_BLOCKS; b++) {
-        for (uint j = 0u; j < 4u; j++) o_mat[b][j] = simdgroup_float8x8(0);
+        for (uint j = 0u; j < V_TILES; j++) o_mat[b][j] = simdgroup_float8x8(0);
     }
 
-    const uint sg_v_dim = sg * 32u;
-    const uint sg_v_byte = sg * 16u;
+    const uint sg_v_dim = sg * V_PER_SG;
+    const uint sg_v_byte = sg * (V_PER_SG >> 1);
 
     for (uint base = p.sinks + split * KVC2_KEYS; base < max_comp_end; base += KVC_SPLITS * KVC2_KEYS) {
         const uint u_count = min(KVC2_KEYS, max_comp_end - base);
         if (tid < KVC2_KEYS) {
             if (tid < u_count) {
-                const ulong idx = ulong(base + tid) * KV_HEADS + kv;
-                sk_sh[tid] = float(scale_k[idx]);
-                sv_sh[tid] = float(scale_v[idx]);
+                sk_sh[tid] = float(scale_k_head[base + tid]);
+                sv_sh[tid] = float(scale_v_head[base + tid]);
             } else {
                 sk_sh[tid] = 0.0f;
                 sv_sh[tid] = 0.0f;
             }
         }
+        if (tid == 0u) any_beta_sh = 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 1. S[ROWS, 64] = Q[ROWS, rank_k] @ K[64, rank_k]^T (each SIMD group owns 8 keys, 0 cross-sg sync!)
+        // 1. S[ROWS, 64] = Q[ROWS, rank_k] @ K[64, rank_k]^T (each SIMD group owns 8 contiguous keys).
         simdgroup_float8x8 part[ROW_BLOCKS];
         for (uint b = 0u; b < ROW_BLOCKS; b++) part[b] = simdgroup_float8x8(0);
         const uint k_base = sg * 8u;
@@ -4395,14 +4406,12 @@ kernel void kv_codec2_attend_impl(
             const uint dst_off = key_local * 16u + chunk2 * 4u;
             const uint key_g = k_base + key_local;
             if (key_g < u_count) {
-                device const uchar *src =
-                    codes + (ulong(base + key_g) * KV_HEADS + kv) * ulong(half_rk) + (d >> 1) + chunk2 * 2u;
-                const uchar b0 = src[0];
-                const uchar b1 = src[1];
-                unp[sg][dst_off] = half(float(b0 & 0xFu) - 7.5f);
-                unp[sg][dst_off + 1u] = half(float(b0 >> 4) - 7.5f);
-                unp[sg][dst_off + 2u] = half(float(b1 & 0xFu) - 7.5f);
-                unp[sg][dst_off + 3u] = half(float(b1 >> 4) - 7.5f);
+                const uchar2 pair = *(device const uchar2 *)(code_k_head + ulong(base + key_g) * ulong(half_rk)
+                                                             + (d >> 1) + chunk2 * 2u);
+                unp[sg][dst_off] = half(float(pair.x & 0xFu) - 7.5f);
+                unp[sg][dst_off + 1u] = half(float(pair.x >> 4) - 7.5f);
+                unp[sg][dst_off + 2u] = half(float(pair.y & 0xFu) - 7.5f);
+                unp[sg][dst_off + 3u] = half(float(pair.y >> 4) - 7.5f);
             } else {
                 unp[sg][dst_off] = half(0.0f);
                 unp[sg][dst_off + 1u] = half(0.0f);
@@ -4415,7 +4424,7 @@ kernel void kv_codec2_attend_impl(
                 simdgroup_load(kt, unp[sg] + sub * 8u, 16, ulong2(0), true);
                 for (uint b = 0u; b < ROW_BLOCKS; b++) {
                     simdgroup_half8x8 qr;
-                    simdgroup_load(qr, q_sh + b * 8u * 256u + d + sub * 8u, 256);
+                    simdgroup_load(qr, q_sh + b * 8u * MAX_RK + d + sub * 8u, MAX_RK);
                     simdgroup_multiply_accumulate(part[b], qr, kt, part[b]);
                 }
             }
@@ -4426,9 +4435,9 @@ kernel void kv_codec2_attend_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. Online softmax over 64 keys (3 rows per SIMD group, 2 keys per lane).
-        for (uint r_l = 0u; r_l < SHARED; r_l++) {
-            const uint row = sg * SHARED + r_l;
+        // 2. Online softmax over 64 keys (in-place s_sh -> aliased p_sh, 2 keys/lane, 0 cross-row overlap).
+        for (uint r_l = 0u; r_l < ROWS_PER_SG; r_l++) {
+            const uint row = sg + r_l * GROUPS;
             if (row >= ROWS) break;
             const uint tok = tok0 + row / SHARED;
             const uint h = kv * SHARED + row % SHARED;
@@ -4462,13 +4471,14 @@ kernel void kv_codec2_attend_impl(
             }
             const uint rb = row >> 3;
             const uint r8 = row & 7u;
+            threadgroup half *p_row = p_sh + row * P_STRIDE;
             if (base < ce) {
                 const float mt = simd_max(max(s0, s1));
                 const half h0 = (base + k0 < ce) ? half(exp(s0 - mt)) : half(0.0f);
                 const half h1 = (base + k1 < ce) ? half(exp(s1 - mt)) : half(0.0f);
                 const float zt = simd_sum(float(h0) + float(h1));
-                p_sh[row * KVC2_KEYS + k0] = h0;
-                p_sh[row * KVC2_KEYS + k1] = h1;
+                p_row[k0] = h0;
+                p_row[k1] = h1;
                 const float m_old = tops[r_l];
                 const float m_new = max(m_old, mt);
                 const float a = (totals[r_l] > 0.0f) ? exp(m_old - m_new) : 0.0f;
@@ -4478,10 +4488,11 @@ kernel void kv_codec2_attend_impl(
                 if (lane == 0u) {
                     keeps[rb * 64u + r8 * 8u + r8] = a;
                     betas[rb * 64u + r8 * 8u + r8] = b;
+                    if (b != 0.0f) any_beta_sh = 1u;
                 }
             } else {
-                p_sh[row * KVC2_KEYS + k0] = half(0.0f);
-                p_sh[row * KVC2_KEYS + k1] = half(0.0f);
+                p_row[k0] = half(0.0f);
+                p_row[k1] = half(0.0f);
                 if (lane == 0u) {
                     keeps[rb * 64u + r8 * 8u + r8] = 1.0f;
                     betas[rb * 64u + r8 * 8u + r8] = 0.0f;
@@ -4490,7 +4501,9 @@ kernel void kv_codec2_attend_impl(
         }
         // Zero padded rows in p_sh and set identity keeps/betas for padded rows.
         for (uint i = tid; i < (MAX_ROWS - ROWS) * KVC2_KEYS; i += THREADS) {
-            p_sh[ROWS * KVC2_KEYS + i] = half(0.0f);
+            const uint pr = ROWS + i / KVC2_KEYS;
+            const uint pc = i % KVC2_KEYS;
+            p_sh[pr * P_STRIDE + pc] = half(0.0f);
         }
         if (tid >= ROWS && tid < MAX_ROWS) {
             const uint rb = tid >> 3;
@@ -4500,36 +4513,57 @@ kernel void kv_codec2_attend_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. O_mat = keep * O_mat + beta * (P[ROWS, 64] @ (scale_v * V[64, 32]))
-        if (sg_v_dim < p.rank_v) {
-            simdgroup_float8x8 delta[ROW_BLOCKS][4];
+        // 3. O_mat = keep * O_mat + beta * (P[ROWS, 64] @ (scale_v * V[64, V_PER_SG]))
+        if (any_beta_sh != 0u && sg_v_dim < p.rank_v) {
+            simdgroup_float8x8 delta[ROW_BLOCKS][V_TILES];
             for (uint b = 0u; b < ROW_BLOCKS; b++) {
-                for (uint j = 0u; j < 4u; j++) delta[b][j] = simdgroup_float8x8(0);
+                for (uint j = 0u; j < V_TILES; j++) delta[b][j] = simdgroup_float8x8(0);
             }
             for (uint kb = 0u; kb < KVC2_KEYS / 8u; kb++) {
                 const uint key_local = lane >> 2; // 0..7
-                const uint chunk4 = lane & 3u;    // 0..3 -> 4 bytes = 8 dims
+                const uint chunk = lane & 3u;     // 0..3
                 const uint key_g = kb * 8u + key_local;
-                const uint dst_off = key_local * 32u + chunk4 * 8u;
-                if (key_g < u_count) {
-                    const float sv = sv_sh[key_g];
-                    device const uchar *src =
-                        code_v + (ulong(base + key_g) * KV_HEADS + kv) * ulong(half_rv) + sg_v_byte + chunk4 * 4u;
-                    for (uint bi = 0u; bi < 4u; bi++) {
-                        const uchar byte = src[bi];
-                        unp[sg][dst_off + bi * 2u] = half((float(byte & 0xFu) - 7.5f) * sv);
-                        unp[sg][dst_off + bi * 2u + 1u] = half((float(byte >> 4) - 7.5f) * sv);
+                if (V_PER_SG == 16u) {
+                    const uint dst_off = key_local * 16u + chunk * 4u;
+                    if (key_g < u_count) {
+                        const float sv = sv_sh[key_g];
+                        const uchar2 pair = *(device const uchar2 *)(code_v_head + ulong(base + key_g) * ulong(half_rv)
+                                                                     + sg_v_byte + chunk * 2u);
+                        unp[sg][dst_off] = half((float(pair.x & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 1u] = half((float(pair.x >> 4) - 7.5f) * sv);
+                        unp[sg][dst_off + 2u] = half((float(pair.y & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 3u] = half((float(pair.y >> 4) - 7.5f) * sv);
+                    } else {
+                        unp[sg][dst_off] = half(0.0f);
+                        unp[sg][dst_off + 1u] = half(0.0f);
+                        unp[sg][dst_off + 2u] = half(0.0f);
+                        unp[sg][dst_off + 3u] = half(0.0f);
                     }
                 } else {
-                    for (uint di = 0u; di < 8u; di++) unp[sg][dst_off + di] = half(0.0f);
+                    const uint dst_off = key_local * 32u + chunk * 8u;
+                    if (key_g < u_count) {
+                        const float sv = sv_sh[key_g];
+                        const uchar4 quad = *(device const uchar4 *)(code_v_head + ulong(base + key_g) * ulong(half_rv)
+                                                                     + sg_v_byte + chunk * 4u);
+                        unp[sg][dst_off] = half((float(quad.x & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 1u] = half((float(quad.x >> 4) - 7.5f) * sv);
+                        unp[sg][dst_off + 2u] = half((float(quad.y & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 3u] = half((float(quad.y >> 4) - 7.5f) * sv);
+                        unp[sg][dst_off + 4u] = half((float(quad.z & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 5u] = half((float(quad.z >> 4) - 7.5f) * sv);
+                        unp[sg][dst_off + 6u] = half((float(quad.w & 0xFu) - 7.5f) * sv);
+                        unp[sg][dst_off + 7u] = half((float(quad.w >> 4) - 7.5f) * sv);
+                    } else {
+                        for (uint di = 0u; di < 8u; di++) unp[sg][dst_off + di] = half(0.0f);
+                    }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint b = 0u; b < ROW_BLOCKS; b++) {
                     simdgroup_half8x8 pm;
-                    simdgroup_load(pm, p_sh + b * 8u * KVC2_KEYS + kb * 8u, KVC2_KEYS);
-                    for (uint j = 0u; j < 4u; j++) {
+                    simdgroup_load(pm, p_sh + b * 8u * P_STRIDE + kb * 8u, P_STRIDE);
+                    for (uint j = 0u; j < V_TILES; j++) {
                         simdgroup_half8x8 vj;
-                        simdgroup_load(vj, unp[sg] + j * 8u, 32);
+                        simdgroup_load(vj, unp[sg] + j * 8u, V_PER_SG);
                         simdgroup_multiply_accumulate(delta[b][j], pm, vj, delta[b][j]);
                     }
                 }
@@ -4539,7 +4573,7 @@ kernel void kv_codec2_attend_impl(
                 simdgroup_float8x8 keep_m, beta_m;
                 simdgroup_load(keep_m, keeps + b * 64u, 8);
                 simdgroup_load(beta_m, betas + b * 64u, 8);
-                for (uint j = 0u; j < 4u; j++) {
+                for (uint j = 0u; j < V_TILES; j++) {
                     simdgroup_multiply(o_mat[b][j], keep_m, o_mat[b][j]);
                     simdgroup_multiply_accumulate(o_mat[b][j], beta_m, delta[b][j], o_mat[b][j]);
                 }
@@ -4550,8 +4584,8 @@ kernel void kv_codec2_attend_impl(
 
     // Store scores (m, z)
     if (lane == 0u) {
-        for (uint r_l = 0u; r_l < SHARED; r_l++) {
-            const uint row = sg * SHARED + r_l;
+        for (uint r_l = 0u; r_l < ROWS_PER_SG; r_l++) {
+            const uint row = sg + r_l * GROUPS;
             if (row >= ROWS) break;
             const uint tok = tok0 + row / SHARED;
             const uint h = kv * SHARED + row % SHARED;
@@ -4561,11 +4595,11 @@ kernel void kv_codec2_attend_impl(
         }
     }
 
-    // Store O_mat[ROW_BLOCKS][4] via s_sh staging (reuse s_sh as [MAX_ROWS, 256]? No, use unp[sg] as 128 floats!).
+    // Store O_mat[ROW_BLOCKS][V_TILES] via unp[sg] (64 floats = 128 halfs).
     if (sg_v_dim < p.rank_v) {
-        threadgroup float *o_tmp = (threadgroup float *)unp[sg]; // 128 floats = 2 x 8x8 tiles
+        threadgroup float *o_tmp = (threadgroup float *)unp[sg];
         for (uint b = 0u; b < ROW_BLOCKS; b++) {
-            for (uint j = 0u; j < 4u; j++) {
+            for (uint j = 0u; j < V_TILES; j++) {
                 const uint dim_base = sg_v_dim + j * 8u;
                 simdgroup_store(o_mat[b][j], o_tmp, 8);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -4585,15 +4619,30 @@ kernel void kv_codec2_attend_impl(
     }
 }
 
-template [[host_name("kv_codec2_attend_w8")]] kernel void kv_codec2_attend_impl<8u>(
+template [[host_name("kv_codec2_attend_w16_r128")]] kernel void kv_codec2_attend_impl<16u, 128u, 16u>(
     device const float *, device const float *, device const uchar *, device float *,
     constant KvCodec2Attend &, uint2, uint, uint, uint);
-template [[host_name("kv_codec2_attend_w4")]] kernel void kv_codec2_attend_impl<4u>(
+template [[host_name("kv_codec2_attend_w8_r128")]] kernel void kv_codec2_attend_impl<8u, 128u, 16u>(
     device const float *, device const float *, device const uchar *, device float *,
     constant KvCodec2Attend &, uint2, uint, uint, uint);
-template [[host_name("kv_codec2_attend_w2")]] kernel void kv_codec2_attend_impl<2u>(
+template [[host_name("kv_codec2_attend_w4_r128")]] kernel void kv_codec2_attend_impl<4u, 128u, 16u>(
     device const float *, device const float *, device const uchar *, device float *,
     constant KvCodec2Attend &, uint2, uint, uint, uint);
-template [[host_name("kv_codec2_attend_w1")]] kernel void kv_codec2_attend_impl<1u>(
+template [[host_name("kv_codec2_attend_w2_r128")]] kernel void kv_codec2_attend_impl<2u, 128u, 16u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodec2Attend &, uint2, uint, uint, uint);
+template [[host_name("kv_codec2_attend_w1_r128")]] kernel void kv_codec2_attend_impl<1u, 128u, 16u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodec2Attend &, uint2, uint, uint, uint);
+template [[host_name("kv_codec2_attend_w8")]] kernel void kv_codec2_attend_impl<8u, 256u, 32u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodec2Attend &, uint2, uint, uint, uint);
+template [[host_name("kv_codec2_attend_w4")]] kernel void kv_codec2_attend_impl<4u, 256u, 32u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodec2Attend &, uint2, uint, uint, uint);
+template [[host_name("kv_codec2_attend_w2")]] kernel void kv_codec2_attend_impl<2u, 256u, 32u>(
+    device const float *, device const float *, device const uchar *, device float *,
+    constant KvCodec2Attend &, uint2, uint, uint, uint);
+template [[host_name("kv_codec2_attend_w1")]] kernel void kv_codec2_attend_impl<1u, 256u, 32u>(
     device const float *, device const float *, device const uchar *, device float *,
     constant KvCodec2Attend &, uint2, uint, uint, uint);

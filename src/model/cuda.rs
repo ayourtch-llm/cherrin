@@ -756,6 +756,11 @@ struct Kernels {
     kv_codec_finish: Kernel,
     kv_codec2_encode: Kernel,
     kv_codec2_fold_q: Kernel,
+    kv_codec2_attend_w16_r128: Kernel,
+    kv_codec2_attend_w8_r128: Kernel,
+    kv_codec2_attend_w4_r128: Kernel,
+    kv_codec2_attend_w2_r128: Kernel,
+    kv_codec2_attend_w1_r128: Kernel,
     kv_codec2_attend_w8: Kernel,
     kv_codec2_attend_w4: Kernel,
     kv_codec2_attend_w2: Kernel,
@@ -849,7 +854,7 @@ struct KvCodec2Encode {
     n_runs: u32,
     start_pos: u32,
     sinks: u32,
-    _pad: u32,
+    pos_stride: u32,
 }
 
 #[repr(C)]
@@ -882,7 +887,7 @@ struct KvCodec2Attend {
     recent: u32,
     rank_k: u32,
     rank_v: u32,
-    _pad: u32,
+    pos_stride: u32,
 }
 
 struct CudaKvCodecGroup {
@@ -1193,6 +1198,19 @@ impl<'a> GpuModel<'a> {
             kv_codec_finish: gpu.kernel("kv_codec_finish")?,
             kv_codec2_encode: gpu.kernel("kv_codec2_encode")?,
             kv_codec2_fold_q: gpu.kernel("kv_codec2_fold_q")?,
+            kv_codec2_attend_w16_r128: {
+                let k = gpu.kernel("kv_codec2_attend_w16_r128")?;
+                gpu.set_shared_carveout(k, 75);
+                k
+            },
+            kv_codec2_attend_w8_r128: {
+                let k = gpu.kernel("kv_codec2_attend_w8_r128")?;
+                gpu.set_shared_carveout(k, 50);
+                k
+            },
+            kv_codec2_attend_w4_r128: gpu.kernel("kv_codec2_attend_w4_r128")?,
+            kv_codec2_attend_w2_r128: gpu.kernel("kv_codec2_attend_w2_r128")?,
+            kv_codec2_attend_w1_r128: gpu.kernel("kv_codec2_attend_w1_r128")?,
             kv_codec2_attend_w8: {
                 let k = gpu.kernel("kv_codec2_attend_w8")?;
                 gpu.set_shared_carveout(k, 75);
@@ -2514,12 +2532,24 @@ impl<'a> GpuModel<'a> {
                     };
                     self.launch(k.kv_codec2_fold_q, &fold, (KV_HEADS, chunk, 1), THREADS)?;
                     let mut tok_in_chunk = 0usize;
-                    for (w, kernel) in [
-                        (8usize, k.kv_codec2_attend_w8),
-                        (4usize, k.kv_codec2_attend_w4),
-                        (2usize, k.kv_codec2_attend_w2),
-                        (1usize, k.kv_codec2_attend_w1),
-                    ] {
+                    let r128 = rd.rank_k <= 128 && rd.rank_v <= 128;
+                    let widths: &[(usize, Kernel)] = if r128 {
+                        &[
+                            (16usize, k.kv_codec2_attend_w16_r128),
+                            (8usize, k.kv_codec2_attend_w8_r128),
+                            (4usize, k.kv_codec2_attend_w4_r128),
+                            (2usize, k.kv_codec2_attend_w2_r128),
+                            (1usize, k.kv_codec2_attend_w1_r128),
+                        ]
+                    } else {
+                        &[
+                            (8usize, k.kv_codec2_attend_w8),
+                            (4usize, k.kv_codec2_attend_w4),
+                            (2usize, k.kv_codec2_attend_w2),
+                            (1usize, k.kv_codec2_attend_w1),
+                        ]
+                    };
+                    for &(w, kernel) in widths {
                         let count_w = (chunk - tok_in_chunk) / w;
                         if count_w > 0 {
                             let attend = KvCodec2Attend {
@@ -2540,7 +2570,7 @@ impl<'a> GpuModel<'a> {
                                 recent: kc.recent as u32,
                                 rank_k: rd.rank_k as u32,
                                 rank_v: rd.rank_v as u32,
-                                _pad: 0,
+                                pos_stride: session.context as u32,
                             };
                             self.launch(kernel, &attend, (KV_HEADS * KVC_SPLITS, count_w, 1), 128)?;
                             tok_in_chunk += count_w * w;
@@ -2673,7 +2703,7 @@ impl<'a> GpuModel<'a> {
                     n_runs: gc.runs.len() as u32,
                     start_pos: start_pos as u32,
                     sinks: kc.sinks as u32,
-                    _pad: 0,
+                    pos_stride: session.context as u32,
                 };
                 self.launch(self.kernels.kv_codec2_encode, &params, (KV_HEADS, count, 1), THREADS)?;
             } else {

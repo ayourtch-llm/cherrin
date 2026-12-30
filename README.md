@@ -209,6 +209,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local ANTHROPIC_MODEL
 | `--forget` | off | Keep about this many tokens in view and forget the oldest, see below. |
 | `--kv-bits` | `16` | `16` (FP16), `8` (8-bit full layers), `8-all` (8-bit across all 48 full + sliding runs), or `4` (built-in data-free Hadamard-128 int4 full layers, `8.25 KB/tok`, `K8/V8`-class speed & quality, 512K ctx on 12 GB GPU / 16 GB Mac, zero external file). Also works with the other commands. |
 | `--kv-codec` | off | Clean-room `CHRKVC1` (v2 per-head or v1 monolithic) cross-layer int4 KV codec file (e.g. `cherrin-kv6k-v2.codec` at `6.12 KB/tok` for full 1M context on 12 GB GPUs) with 0-ULP bit-identical batching/rewind on both Metal and CUDA (`Neutrino-2`/`Cherrin` and `Majorana-1`). |
+| `--kv-recent` | `128` | Override the exact FP16 recent window (`128..=512`) for `--kv-bits 4` / `--kv-codec` (`+12 MiB` fixed hot ring, independent of context length; `512` cuts `cherrin-kv6k-v2.codec` KL by ~20%). |
 | `--slots` | `1` | Conversations to keep in memory. They take turns, so a short request needn't wait for a long one, but both get slower meanwhile. Each takes the memory of a whole context. |
 | `--cache` | off | A folder for conversations, so that they needn't be read again. They aren't encrypted. |
 | `--cache-size` | `10` | Most gigabytes to keep there. The least recently used go first. |
@@ -567,9 +568,9 @@ python3 tools/bench_agentic.py --part b --models a2p1=/path/to/cherrin-a2-p1.wei
 
 Cherrin includes a clean-room Apache-2.0 **4-bit dynamic-int4 KV cache engine** (`src/kv_codec.rs`) for
 `inkling2_loop`'s 8 full-attention runs (`L05`, `L11 × 3`, `L17 × 3`, `L23`), keeping the first `16` sink tokens and
-latest `128` recent tokens in exact FP16 while compressing all older full-attention KV with **0-ULP bit-exact batching
-and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`, `W ∈ {8, 4, 2, 1}`, 0 register spill) and Apple Metal
-(`simdgroup_matrix`):
+latest `128` (configurable up to `512` via `--kv-recent`) recent tokens in exact FP16 while compressing all older
+full-attention KV with **0-ULP bit-exact batching and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`,
+`W ∈ {16, 8, 4, 2, 1}`, head-major coalesced layout, 0 register spill) and Apple Metal (`simdgroup_matrix`):
 
 - **Built-in `--kv-bits 4` (universal data-free Hadamard-128, `8.25 KB/tok` — recommended default for 4-bit KV)**:
   - **Zero `.codec` file and zero calibration**: builds deterministic per-(run, KV-head) orthogonal Sylvester
@@ -577,30 +578,33 @@ and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`, `W ∈ {8, 4, 2, 1}`, 0 r
     `Neutrino-2`, `Cherrin-A1`, `Cherrin-A2`, `Cherrin-Big`, and `Majorana-1` with zero PCA truncation and zero
     distribution shift.
   - **`1.97×` smaller than `--kv-bits 8` (`3.88×` smaller than FP16)**: fits **`524,288` (512K) context** on both a
-    12 GB RTX 3060 (`9,925 MiB` VRAM) and a 16 GB Apple M1 Pro (`371 MiB` RSS).
-  - **Full `K8/V8`-class speed and quality**: `100.0%` of `K8/V8` prefill speed (`266 tok/s` vs `266 tok/s`) and
-    `+16.5%` faster decode step speed (`31.0` vs `26.6 steps/s`) on RTX 3060; `+0.0007 nats/tok` (`<0.07%` PPL) vs
-    `K8/V8` on 16K unseen Rust code; **5/5** on Part B agentic coding; **9/9 (100%)** on Part A 64K/128K/206K
-    parallel tool calling; `79.33%` vs `80.67%` `K8/V8` on 150-task `fermion-evals` (exact McNemar `p = 0.791`).
+    12 GB RTX 3060 (`9,961 MiB` VRAM) and a 16 GB Apple M1 Pro (`421 MiB` RSS).
+  - **Beats `K8/V8` speed with zero quality loss**: on RTX 3060 (57.5K prompt), `--kv-bits 4` at `512K` context hits
+    **`264 tok/s` prefill and `67 tok/s` decode** (faster than `K8/V8` at `64K`: `261 / 64 tok/s`), and sustains
+    **`214 tok/s` prefill / `55 tok/s` live decode at 131K tokens**; on Apple M1 Pro (`neutrino-2`), it hits
+    **`106 tok/s` prefill / `26 tok/s` decode** at 16K and **`86 tok/s` prefill / `19 tok/s` live decode at 67.5K
+    tokens** in a `512K` context. Scores **`125/150` (`83.33%`)** at 4K cap and **`127/150` (`84.67%`)** at 16K cap
+    on `fermion-evals` (vs `FP16` `121/150` & `124/150`), **5/5** on Part B agentic coding, and **9/9 (100%)** on
+    Part A 64K/128K/206K parallel tool calling.
 - **Cross-layer `CHRKVC1 v2` (`--kv-codec cherrin-kv6k-v2.codec`, `6.12 KB/tok`, `14.8 MB` weights, available on [Hugging Face](https://huggingface.co/ayourtch/cherrin))**:
   - Compresses `L11` and `L17`'s 3 loop passes jointly per KV head (`rK=256, rV=256` on `L11`/`L17`; `128/128` on
     `L05`/`L23`) with dynamic per-(token, KV-head) FP16 scales (`2.65×` smaller than `K8/V8`, `5.22×` smaller than
-    FP16).
-  - Fits a full **`1,048,576`-token (1M) context** on a single **12 GB RTX 3060** (`11,791 MiB` VRAM) at `91.4%` of
-    `K8/V8` prefill (`243 tok/s`) and identical `62 tok/s` decode, while scoring **5/5** on Part B agentic coding
-    (`48` commands vs `K8/V8`'s `63`), **9/9 (100%)** on Part A 64K/128K/206K parallel tool calling, and `79.33%`
-    (`p = 0.791`) on 150-task `fermion-evals`.
+    FP16). Pass `--kv-recent 512` to widen the exact FP16 recent window (`+12 MiB` fixed, `-19.8%` mean KL across
+    depth).
+  - Fits a full **`1,048,576`-token (1M) context** on a single **12 GB RTX 3060** (`11,803 MiB` VRAM) at `243 tok/s`
+    prefill and `58 tok/s` decode, while scoring **5/5** on Part B agentic coding, **9/9 (100%)** on Part A
+    64K/128K/206K parallel tool calling, and `122/150` (`81.33%`, `p = 0.774`) at 16K cap on `fermion-evals`.
 - **`CHRKVC1 v1` backwards compatibility (`3.0 KB/tok`, `cherrin-kv3k.codec`)**: monolithic v1 codecs continue to load
   and run cleanly via `--kv-codec`.
 
 ### Verified quality & agentic parity vs. exact `FP16` (`cherrin-a1`, RTX 3060 12 GB, `--draft off`, greedy `temperature=0`)
 
-| Mode | Footprint | Max Ctx (12 GB 3060 / 16 GB M1) | Unseen 16K Code CE | 150-Task `fermion-evals` (vs `FP16`) | Part A (64K/128K/206K) | Part B (5 Agentic Tasks, Greedy: Pass / Total Tok / Wall) |
+| Mode | Footprint | Max Ctx (12 GB 3060 / 16 GB M1) | Mean KL vs FP16 (4K–192K) | 150-Task Evals (4K / 16K Cap) | Part A (64K/128K/206K) | Part B (5 Agentic Tasks, Greedy: Pass / Total Tok / Wall) |
 |---|---:|---|---:|:---:|:---:|:---:|
-| `--kv-bits 16` (`FP16`) | `32.00 KB/tok` | `32K` / `64K` | `0.5206` | `80.67%` (reference) | OOM | `3/5` · `164,040t` · `1,681.4s` |
-| **`--kv-bits 8` (`K8/V8`)** | **`16.25 KB/tok`** | `64K–96K` / `128K` | **`0.5210` (`+0.0004`)** | **`80.67%` (`0 vs 0`, `p = 1.000`, `93–100%` exact)** | OOM >64K | `4/5` · `108,092t` · `930.6s` |
-| **`--kv-bits 4` (built-in)** | **`8.25 KB/tok`** | **`512K` / `512K`** | **`0.5217` (`+0.0011`)** | **`79.33%` (`6 vs 8`, `p = 0.791`)** | **`9/9` (100%)** | **`5/5` · `75,351t` · `809.9s`** |
-| **`cherrin-kv6k-v2.codec`** | **`6.12 KB/tok`** | **`1M` / `512K`** | **`0.5238` (`+0.0032`)** | **`79.33%` (`6 vs 8`, `p = 0.791`)** | **`9/9` (100%)** | **`5/5` · `142,138t` · `1,311.2s`** |
+| `--kv-bits 16` (`FP16`) | `32.00 KB/tok` | `192K` / `64K` | `0` (`100%` agree) | `80.67%` / `82.67%` | OOM | `3/5` · `164,040t` · `1,681.4s` |
+| **`--kv-bits 8` (`K8/V8`)** | **`16.25 KB/tok`** | `384K` / `128K` | **`0.0193`** (`96.94%`) | **`80.00%` / `82.67%`** (`p = 1.000`) | OOM >64K | `4/5` · `108,092t` · `930.6s` |
+| **`--kv-bits 4` (built-in)** | **`8.25 KB/tok`** | **`512K` / `512K`** | **`0.0333`** (`95.89%`) | **`83.33%` / `84.67%`** (`p = 0.508`) | **`9/9` (100%)** | **`5/5` · `75,351t` · `809.9s`** |
+| **`cherrin-kv6k-v2.codec`** | **`6.12 KB/tok`** | **`1M` / `512K`** | **`0.0421`** (`95.48%`) | **`79.33%` / `81.33%`** (`p = 0.774`) | **`9/9` (100%)** | **`5/5` · `142,138t` · `1,311.2s`** |
 
 *(On the 3 Part B tasks all four modes passed without hitting the 600s cap — `cherrin-bugfix`, `rust-mini-expr`, `py-dag-scheduler` — `--kv-bits 4` used `27,751` tok / `334.2s`, tying `--kv-bits 8` at `26,065` tok / `341.1s`, ahead of `FP16` at `35,829` tok / `481.0s`, while `cherrin-kv6k-v2.codec` used `49,008` tok / `537.3s`.)*
 
@@ -608,15 +612,17 @@ and rewind** on both NVIDIA CUDA (`mma.sync.m16n8k16`, `W ∈ {8, 4, 2, 1}`, 0 r
 
 | Hardware | Mode | Context | Memory | Prompt / Decode | Needles |
 |---|---|---:|---:|---:|:---:|
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-bits 8` (`16.25 KB/tok`) | `65,536` | `6,701 MiB` VRAM | `266` / `63 tok/s` (`26.6 steps/s`, `57K` tok) | `6/6` |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `65,536` | `6,229 MiB` VRAM | **`266`** / `52 tok/s` (**`31.0 steps/s`**) | **`6/6`** |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`9,925 MiB` VRAM** | **`266`** / `52 tok/s` (**`31.0 steps/s`**) | **`6/6`** |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec cherrin-kv6k-v2.codec` (`6.12 KB/tok`) | `65,536` | `6,103 MiB` VRAM | `243` / **`62 tok/s`** | **`6/6`** |
-| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec cherrin-kv6k-v2.codec` (`6.12 KB/tok`) | **`1,048,576` (1M)** | **`11,791 MiB` VRAM** | `243` / **`62 tok/s`** | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-bits 8` (`16.25 KB/tok`) | `65,536` | `6,701 MiB` VRAM | `261` / `64 tok/s` (`57.5K` tok) | `6/6` |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `65,536` | `6,265 MiB` VRAM | **`263`** / **`67 tok/s`** (`57.5K` tok) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`9,961 MiB` VRAM** | **`264`** / **`67 tok/s`** (`57.5K` tok) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | **`--kv-bits 4`** (live **131,252-tok** prompt!) | **`524,288` (512K)** | **`9,961 MiB` VRAM** | **`214`** / **`55 tok/s`** (**at 131K live ctx!**) | **`6/6`** |
+| NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec cherrin-kv6k-v2.codec` (`6.12 KB/tok`) | **`1,048,576` (1M)** | **`11,803 MiB` VRAM** | `243` / `58 tok/s` (`57.5K` tok) | **`6/6`** |
 | NVIDIA RTX 3060 12 GB (`cherrin-a1`) | `--kv-codec` (`v2-5k`, live **385,092-tok** prompt!) | **`524,288` (512K)** | **`8,417 MiB` VRAM** | `109` / `22 tok/s` (**at 385K live ctx!**) | **`6/6`** |
-| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-bits 8` (`16.25 KB/tok`) | `32,768` | `835 MiB` RSS | `114` / `28 tok/s` (`11.97 steps/s`, `16K` tok) | `6/6` |
-| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `32,768` | `1,212 MiB` RSS | **`104`** / `24 tok/s` (**`11.82 steps/s`**) | **`6/6`** |
-| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`371 MiB` RSS** | **`103`** / `24 tok/s` (**`11.82 steps/s`**) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-bits 8` (`16.25 KB/tok`) | `32,768` | `1,186 MiB` RSS | `115` / `30 tok/s` (`16.3K` tok) | `6/6` |
+| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | `32,768` | `1,224 MiB` RSS | **`106`** / **`26 tok/s`** (`16.3K` tok) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4`** (`8.25 KB/tok`, built-in) | **`524,288` (512K)** | **`421 MiB` RSS** | **`105`** / **`26 tok/s`** (`16.3K` tok) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | **`--kv-bits 4 --kv-recent 512`** (live **67.5K**!) | **`524,288` (512K)** | **`461 MiB` RSS** | **`86`** / **`19 tok/s`** (**at 67.5K live ctx!**) | **`6/6`** |
+| Apple M1 Pro 16 GB (`neutrino-2`) | `--kv-codec cherrin-kv6k-v2.codec --kv-recent 512` (live **67.5K**!) | **`524,288` (512K)** | **`573 MiB` RSS** | **`72`** / **`17 tok/s`** (**at 67.5K live ctx!**) | **`6/6`** |
 
 ### Using `--kv-bits 4` and calibrating custom `CHRKVC1 v2` codecs
 

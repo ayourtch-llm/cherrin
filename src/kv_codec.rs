@@ -43,8 +43,10 @@ pub const FULL_RUNS_COUNT: usize = 8;
 pub const FULL_RUNS: [usize; FULL_RUNS_COUNT] = [5, 11, 17, 23, 29, 35, 41, 47];
 /// Number of physical full-attention layer groups (`L05`, `L11`, `L17`, `L23`).
 pub const NUM_GROUPS: usize = 4;
-/// Exact hot ring capacity (`>= recent + MAX_BATCH = 128 + 128`).
-pub const HOT_RING: usize = 256;
+/// Exact hot ring capacity (`>= MAX_RECENT + MAX_BATCH = 512 + 128`).
+pub const HOT_RING: usize = 640;
+/// Maximum exact FP16 recent window supported by [`HOT_RING`] without batch-write aliasing.
+pub const MAX_RECENT: usize = HOT_RING - crate::model::MAX_BATCH_COMPAT;
 
 /// Maps an absolute layer run (`0..48`) to its full-attention index (`0..8`), if full.
 #[inline]
@@ -283,6 +285,26 @@ impl KvCodec {
         self.version == 2
     }
 
+    /// Override the exact FP16 recent window (`MAX_BATCH_COMPAT..=MAX_RECENT`, i.e. `128..=512`).
+    ///
+    /// Widening `recent` from `128` to `512` uses the fixed `HOT_RING = 640` ring buffer (`+12 MiB`
+    /// per session, independent of context length) and cuts cross-layer v2 KL by ~20% across depth.
+    pub fn with_recent(mut self, recent: usize) -> Result<Self> {
+        ensure!(
+            (crate::model::MAX_BATCH_COMPAT..=MAX_RECENT).contains(&recent),
+            "--kv-recent ({recent}) must be in {}..={MAX_RECENT}",
+            crate::model::MAX_BATCH_COMPAT
+        );
+        if recent != self.recent {
+            self.recent = recent;
+            // Mix the overridden recent window into the session fingerprint so caches stay isolated.
+            for b in b"RECENT:".iter().copied().chain((recent as u64).to_le_bytes()) {
+                self.fingerprint = (self.fingerprint ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Ok(self)
+    }
+
     /// Load a `CHRKVC1` (v1 or v2) codec file from disk.
     pub fn load(path: &Path) -> Result<Self> {
         let mut f = File::open(path).with_context(|| format!("opening KV codec {}", path.display()))?;
@@ -318,8 +340,8 @@ impl KvCodec {
             header.groups.len()
         );
         ensure!(
-            header.recent >= crate::model::MAX_BATCH_COMPAT,
-            "CHRKVC1 recent window ({}) must be >= {}",
+            (crate::model::MAX_BATCH_COMPAT..=MAX_RECENT).contains(&header.recent),
+            "CHRKVC1 recent window ({}) must be in {}..={MAX_RECENT}",
             header.recent,
             crate::model::MAX_BATCH_COMPAT
         );
@@ -1175,5 +1197,15 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.groups.len(), FULL_RUNS_COUNT);
         assert_eq!(loaded.bytes_per_token(), 8448);
+
+        // Verify with_recent bounds and fingerprint isolation.
+        let orig_fp = loaded.fingerprint;
+        let same = loaded.clone().with_recent(128).expect("128 valid");
+        assert_eq!(same.fingerprint, orig_fp);
+        let wide = loaded.clone().with_recent(512).expect("512 valid");
+        assert_eq!(wide.recent, 512);
+        assert_ne!(wide.fingerprint, orig_fp);
+        assert!(loaded.clone().with_recent(64).is_err());
+        assert!(loaded.with_recent(513).is_err());
     }
 }

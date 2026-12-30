@@ -143,6 +143,7 @@ def run_one(
     max_tokens: int,
     timeout: int,
     cuda_device: str | None,
+    kv_recent: int | None = None,
 ) -> dict:
     cmd = [
         str(binary),
@@ -164,10 +165,14 @@ def run_one(
         cmd.extend(["--kv-bits", "16"])
     elif kind == "k4v4":
         cmd.extend(["--kv-bits", "4"])
+        if kv_recent is not None:
+            cmd.extend(["--kv-recent", str(kv_recent)])
     elif kind == "codec":
         if not codec:
             raise SystemExit("--codec <FILE> is required for 'codec' mode")
         cmd.extend(["--kv-codec", codec])
+        if kv_recent is not None:
+            cmd.extend(["--kv-recent", str(kv_recent)])
 
     env = os.environ.copy()
     if cuda_device is not None:
@@ -252,6 +257,7 @@ def main() -> None:
     ap.add_argument("--binary", default=str(repo_root / "target/release/cherrin"), help="Path to cherrin binary")
     ap.add_argument("--model", default=None, help="Optional path to model weights (defaults to cherrin auto-detect)")
     ap.add_argument("--codec", default=None, help="Path to .codec (CHRKVC1) file")
+    ap.add_argument("--kv-recent", type=int, default=None, help="Optional --kv-recent override (128..=512) for k4v4/codec")
     ap.add_argument("--target-chars", type=int, default=45000, help="Approx haystack prompt size in chars (~45K ≈ 16K tok, ~162K ≈ 59K tok)")
     ap.add_argument(
         "--modes",
@@ -286,6 +292,7 @@ def main() -> None:
             max_tokens=args.max_tokens,
             timeout=args.timeout,
             cuda_device=args.cuda_device,
+            kv_recent=args.kv_recent,
         )
         results.append(r)
         mem = r["vram"] if r["vram"] else (f"{r['rss_mib']:.0f} MiB RSS" if r["rss_mib"] is not None else "n/a")

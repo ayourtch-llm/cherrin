@@ -878,7 +878,11 @@ fn kv_codec_batches_and_rewind_are_bit_exact() {
     let c = Container::open(&crate::models::find_neutrino()).unwrap();
     let model = Model::load(&c).unwrap();
     let codec = if let Ok(p) = std::env::var("CHERRIN_KV_CODEC") {
-        crate::kv_codec::KvCodec::load(std::path::Path::new(&p)).unwrap()
+        if p == "hadamard" {
+            crate::kv_codec::KvCodec::hadamard_universal()
+        } else {
+            crate::kv_codec::KvCodec::load(std::path::Path::new(&p)).unwrap()
+        }
     } else {
         // Self-contained deterministic codec so this test runs anywhere without extra files.
         let group_defs = [
@@ -951,19 +955,25 @@ fn kv_codec_batches_and_rewind_are_bit_exact() {
         loaded
     };
 
+    let codec = if let Ok(r) = std::env::var("CHERRIN_KV_RECENT") {
+        codec.with_recent(r.parse().unwrap()).unwrap()
+    } else {
+        codec.with_recent(512).unwrap()
+    };
+
     let mut gpu = GpuModel::new(&c, &model).unwrap();
     gpu.set_kv_codec(&codec).unwrap();
 
-    // 320 tokens crosses sinks (16), recent+sinks (144), and HOT_RING wrap (256)!
-    let tokens: Vec<u32> = (0..320u64).map(|i| ((i * i * 3571 + 41) % 200_000) as u32).collect();
+    // 720 tokens crosses sinks (16), recent+sinks (up to 528), and HOT_RING wrap (640)!
+    let tokens: Vec<u32> = (0..720u64).map(|i| ((i * i * 3571 + 41) % 200_000) as u32).collect();
 
-    // 1. Reference: MAX_BATCH chunks (128 + 128 + 64)
-    let mut s_ref = gpu.session(400).unwrap();
+    // 1. Reference: MAX_BATCH chunks (5 * 128 + 80)
+    let mut s_ref = gpu.session(800).unwrap();
     let want = gpu.forward(&mut s_ref, &tokens, true).unwrap().unwrap();
     assert!(want.iter().all(|v| v.is_finite()), "non-finite logits from CHRKVC1");
 
-    // 2. Irregular batch sizes crossing every boundary (sinks=16, compressed=144, HOT_RING=256)
-    let mut s_irr = gpu.session(400).unwrap();
+    // 2. Irregular batch sizes crossing every boundary (sinks=16, compressed=528, HOT_RING=640)
+    let mut s_irr = gpu.session(800).unwrap();
     let mut at = 0;
     let sizes = [5usize, 13, 1, 29, 64, 3, 41, 17, 1, 73, 19, 11, 47];
     let mut got_irr = None;
@@ -987,23 +997,23 @@ fn kv_codec_batches_and_rewind_are_bit_exact() {
         "CHRKVC1 irregular batches differed from MAX_BATCH (max_diff={max_diff_irr:.3e})"
     );
 
-    // 3. Single-token tail across HOT_RING wrap (250..320) + undo + checkpoint/rewind!
-    let mut s_rw = gpu.session(400).unwrap();
-    gpu.forward(&mut s_rw, &tokens[..250], false).unwrap();
+    // 3. Single-token tail across HOT_RING wrap (620..720) + undo + checkpoint/rewind!
+    let mut s_rw = gpu.session(800).unwrap();
+    gpu.forward(&mut s_rw, &tokens[..620], false).unwrap();
     let cp = gpu.checkpoint(&s_rw);
-    // Detour past HOT_RING wrap to overwrite hot ring slots, then rewind!
-    let detour: Vec<u32> = (0..60).map(|i| (i * 97 + 1234) % 200_000).collect();
+    // Detour past HOT_RING wrap (640) to overwrite hot ring slots, then rewind!
+    let detour: Vec<u32> = (0..80).map(|i| (i * 97 + 1234) % 200_000).collect();
     gpu.forward(&mut s_rw, &detour, false).unwrap();
     gpu.undo(&mut s_rw, 5);
     gpu.rewind(&mut s_rw, &cp);
-    // Now read 250..310 in small batches with an undo, then 310..320 one token at a time!
-    gpu.forward(&mut s_rw, &tokens[250..290], false).unwrap();
-    gpu.forward(&mut s_rw, &[tokens[290], tokens[291], 42, 43, 44], false)
+    // Now read 620..710 in small batches with an undo, then 710..720 one token at a time!
+    gpu.forward(&mut s_rw, &tokens[620..690], false).unwrap();
+    gpu.forward(&mut s_rw, &[tokens[690], tokens[691], 42, 43, 44], false)
         .unwrap();
     gpu.undo(&mut s_rw, 3);
-    gpu.forward(&mut s_rw, &tokens[292..310], false).unwrap();
+    gpu.forward(&mut s_rw, &tokens[692..710], false).unwrap();
     let mut got_rw = None;
-    for (idx, &tok) in tokens[310..].iter().enumerate() {
+    for (idx, &tok) in tokens[710..].iter().enumerate() {
         got_rw = gpu.forward(&mut s_rw, &[tok], idx + 1 == 10).unwrap();
     }
     let got_rw = got_rw.unwrap();

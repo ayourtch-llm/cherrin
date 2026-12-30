@@ -463,7 +463,7 @@ def main():
     ap.add_argument("--ranks-v", default="128,192,192,128", help="v2 per-KV-head value ranks for L05,L11,L17,L23")
     ap.add_argument("--ranks", default="1024,2048,2048,1024", help="v1 total group ranks for L05,L11,L17,L23")
     ap.add_argument("--sinks", type=int, default=16, help="Exact sink tokens at position 0..sinks")
-    ap.add_argument("--recent", type=int, default=128, help="Exact recent window (>= 128 for bit-exact batching)")
+    ap.add_argument("--recent", type=int, default=128, help="Exact recent window (128..=512 for bit-exact batching)")
     ap.add_argument("--max-train-tokens", type=int, default=24000, help="v2 max training tokens (0 = all)")
     ap.add_argument("--wk", type=float, default=1.4, help="v1 key emphasis weight relative to V during PCA")
     ap.add_argument("--clip-sigma", type=float, default=2.8, help="v1 symmetric int4 clip threshold in latent std devs")
@@ -472,8 +472,8 @@ def main():
     ap.add_argument("--device", default="cuda" if (torch is not None and torch.cuda.is_available()) else "cpu")
     args = ap.parse_args()
 
-    if args.recent < 128:
-        raise SystemExit("--recent must be >= 128 to preserve bit-identical batching")
+    if args.recent < 128 or args.recent > 512:
+        raise SystemExit("--recent must be in 128..=512 to fit HOT_RING=640 with bit-identical batching")
 
     t0 = time.time()
     if args.hadamard:
