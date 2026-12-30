@@ -18,6 +18,10 @@ const EVERY: usize = 32;
 /// Tail checked for verbatim short-period loops (at least four consecutive copies with no mismatches).
 const EXACT_WINDOW: usize = 128;
 const EXACT_MAX_PERIOD: usize = 32;
+/// Medium-period verbatim loops (`33..=96`, e.g. repeating 1–2 sentence paragraphs) trigger after
+/// three consecutive identical copies with zero mismatches.
+const EXACT_MEDIUM_MAX_PERIOD: usize = 96;
+const EXACT_MEDIUM_COPIES: usize = 3;
 
 /// Follows a reply, token by token.
 #[derive(Default)]
@@ -83,13 +87,25 @@ impl Watch {
     }
 }
 
-/// Whether the latest [`EXACT_WINDOW`] tokens repeat verbatim with period `1..=[EXACT_MAX_PERIOD]`.
+/// Whether the tail repeats verbatim:
+/// - period `1..=EXACT_MAX_PERIOD` across the latest [`EXACT_WINDOW`] tokens (>= 4 copies), or
+/// - period `(EXACT_MAX_PERIOD + 1)..=EXACT_MEDIUM_MAX_PERIOD` across [`EXACT_MEDIUM_COPIES`]
+///   consecutive verbatim copies (`3 * p` tokens, zero mismatches).
 fn exact_cycle(tokens: &[u32]) -> bool {
-    let Some(start) = tokens.len().checked_sub(EXACT_WINDOW) else {
-        return false;
-    };
-    let tail = &tokens[start..];
-    (1..=EXACT_MAX_PERIOD).any(|p| tail[p..] == tail[..EXACT_WINDOW - p])
+    if let Some(start) = tokens.len().checked_sub(EXACT_WINDOW) {
+        let tail = &tokens[start..];
+        if (1..=EXACT_MAX_PERIOD).any(|p| tail[p..] == tail[..EXACT_WINDOW - p]) {
+            return true;
+        }
+    }
+    let max_p = EXACT_MEDIUM_MAX_PERIOD.min(tokens.len() / EXACT_MEDIUM_COPIES);
+    for p in (EXACT_MAX_PERIOD + 1)..=max_p {
+        let tail = &tokens[tokens.len() - p * EXACT_MEDIUM_COPIES..];
+        if tail[p..] == tail[..p * (EXACT_MEDIUM_COPIES - 1)] {
+            return true;
+        }
+    }
+    false
 }
 
 /// The share of the latest `window` passages that are different from each other. `None` if there's too little text.
@@ -130,10 +146,23 @@ mod tests {
         assert!(!exact_cycle(&broken));
         assert!(!exact_cycle(&p24[..EXACT_WINDOW - 1]));
 
-        // Period 33 exceeds EXACT_MAX_PERIOD, so it falls through to the 768-token novelty check.
-        let p33: Vec<u32> = (0..900).map(|i| 10 + (i % 33) as u32).collect();
-        assert!(!exact_cycle(&p33[..EXACT_WINDOW]));
-        assert_eq!(first_stuck(&p33), Some(WINDOW));
+        // Medium periods (33..=96, e.g. 45-token 2-sentence loops) trigger after 3 verbatim copies.
+        let p45: Vec<u32> = (0..300).map(|i| 10 + (i % 45) as u32).collect();
+        assert!(!exact_cycle(&p45[..90])); // 2 copies is not enough
+        assert!(exact_cycle(&p45[..135])); // 3 copies triggers immediately
+        assert_eq!(first_stuck(&p45), Some(160)); // next EVERY=32 check after 135
+        let mut p45_broken = p45[..135].to_vec();
+        p45_broken[60] = 999;
+        assert!(!exact_cycle(&p45_broken));
+
+        let p96: Vec<u32> = (0..400).map(|i| 10 + (i % 96) as u32).collect();
+        assert!(!exact_cycle(&p96[..287]));
+        assert_eq!(first_stuck(&p96), Some(288));
+
+        // Period 97 exceeds EXACT_MEDIUM_MAX_PERIOD, so it falls through to the 768-token novelty check.
+        let p97: Vec<u32> = (0..900).map(|i| 10 + (i % 97) as u32).collect();
+        assert!(!exact_cycle(&p97[..300]));
+        assert_eq!(first_stuck(&p97), Some(WINDOW));
 
         // Repetitive template with distinct values (e.g. listing numbers) must not trigger.
         let mut structured = Vec::new();
@@ -145,8 +174,8 @@ mod tests {
 
     #[test]
     fn catches_short_and_medium_cycles() {
-        // Short cycle: caught as soon as the 768-token window fills.
-        let short: Vec<u32> = (0..1000).map(|i| 10 + (i % 50) as u32).collect();
+        // 120-token cycle (> EXACT_MEDIUM_MAX_PERIOD): caught as soon as the 768-token window fills.
+        let short: Vec<u32> = (0..1000).map(|i| 10 + (i % 120) as u32).collect();
         assert_eq!(first_stuck(&short), Some(WINDOW));
 
         // 450-token cycle: stays above 0.35 in the 768-token window (450/761 = 0.59),

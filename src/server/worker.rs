@@ -1564,11 +1564,16 @@ pub(crate) mod tests {
 
     #[test]
     fn endless_thinking_is_ended() {
-        let circle = |count: usize| (0..count as u32).map(|i| 100 + i % 50);
         let end = vec![7, 8, END, 9, TEXT];
-        for (thinks, wraps) in [(true, true), (false, false)] {
+        // A 50-token verbatim cycle is caught early by exact-cycle detection (~160 tokens),
+        // a 120-token cycle is caught once the 768-token novelty window fills, and non-thinking never wraps.
+        for (period, thinks, expected) in [
+            (50u32, true, Some(150..200)),
+            (120u32, true, Some(700..1000)),
+            (50u32, false, None),
+        ] {
             let mut script = vec![if thinks { THINKING } else { TEXT }];
-            script.extend(circle(900));
+            script.extend((0..900u32).map(|i| 100 + i % period));
             let fake = Fake {
                 script: script.clone(),
                 ..Fake::default()
@@ -1594,9 +1599,9 @@ pub(crate) mod tests {
             // The model was told everything, and went on after it.
             assert_eq!(worker.session.seen[3..], reply);
             let at = reply.windows(end.len()).position(|w| w == end);
-            assert_eq!(at.is_some(), wraps);
-            if let Some(at) = at {
-                assert!((700..1000).contains(&at), "after {at} tokens");
+            assert_eq!(at.is_some(), expected.is_some());
+            if let (Some(at), Some(range)) = (at, expected) {
+                assert!(range.contains(&at), "period {period}: after {at} tokens");
                 assert_eq!(reply[at + end.len()..], script[at + end.len()..]);
             } else {
                 assert_eq!(reply, script);

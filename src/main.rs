@@ -1592,7 +1592,11 @@ fn serve(setup: Setup, args: &ServeArgs) -> Result<()> {
         let http_listener = Arc::clone(&listener);
         let http_thread = std::thread::spawn(move || server.listen(&http_listener));
         let shown = std::net::SocketAddr::new(args.host, args.port);
-        let kv_label = gpu.kv_format.label();
+        let kv_label = if setup.kv_codec.is_some() {
+            "4"
+        } else {
+            gpu.kv_format.label()
+        };
         let draft = if setup.draft.is_some() { "on" } else { "off" };
         println!(
             "Serving {display_name} ({model_id}) on {} with a context of {} tokens ({kv_label} KV, draft {draft}, {} slot{}):",
